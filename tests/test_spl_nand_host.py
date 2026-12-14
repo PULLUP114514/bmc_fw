@@ -9,7 +9,7 @@ TESTS = Path(__file__).resolve().parent
 HEADERS = (
     "esp_err.h", "driver/gpio.h", "sdkconfig.h", "driver/spi_slave.h",
     "esp_private/spi_slave_internal.h", "esp_attr.h", "esp_heap_caps.h",
-    "esp_intr_alloc.h", "esp_log.h", "esp_partition.h", "freertos/FreeRTOS.h",
+    "esp_intr_alloc.h", "esp_log.h", "esp_partition.h", "hal/dma_types.h", "freertos/FreeRTOS.h",
     "freertos/task.h", "freertos/semphr.h", "esp_check.h", "esp_cpu.h", "esp_timer.h",
 )
 
@@ -40,11 +40,30 @@ class SplNandHostTests(unittest.TestCase):
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-DCONFIG_BMC_FAST_SPI_SLAVE=1", "-I", str(root), "-I", str(TESTS),
                         str(TESTS / "spl_nand_host.c"), "-o", str(binary)], check=True)
-        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"]):
+        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"]):
             subprocess.run([str(binary), *mode], check=True)
+
+    def test_reuse_asserted_reset_only_on_first_normal_boot(self):
+        subprocess.run([str(self.binary), "initial-reset"], check=True)
+
+    def test_trace_is_allocated_on_demand(self):
+        subprocess.run([str(self.binary), "trace"], check=True)
+
+    def test_rom_custom_and_stock_backup(self):
+        subprocess.run([str(self.binary), "logo"], check=True)
 
     def test_real_spl_page_sequence(self):
         subprocess.run([str(self.binary), "52-pages"], check=True)
+
+    def test_bootinfo_verbosity_and_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("esp_err.h", "esp_app_desc.h", "esp_mac.h", "nvs.h", "sdkconfig.h"):
+                (root / name).touch()
+            binary = root / "bootinfo_host"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", tmp,
+                            str(TESTS / "bootinfo_host.c"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
     def test_image_size_boundaries(self):
         subprocess.run([str(self.binary), "bad-size"], check=True)

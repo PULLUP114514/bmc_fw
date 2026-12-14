@@ -4,7 +4,12 @@
 #include <string.h>
 #include "esp_idf_stub.h"
 
-static uint8_t flash_data[512 * 1024];
+static uint8_t flash_data[2 * 128 * 1024];
+__asm__(".set _binary_falcon_spl_start,flash_data\n"
+        ".set _binary_falcon_spl_end,flash_data+131072\n"
+        ".set _binary_d1s_recovery_spl_start,flash_data+131072\n"
+        ".set _binary_d1s_recovery_spl_end,flash_data+262144");
+#define EPASS_DISPLAY_RESCUE 1
 static const esp_partition_t partition = { sizeof(flash_data) };
 static spi_slave_interface_config_t callbacks;
 static spi_slave_transaction_t *active;
@@ -14,12 +19,27 @@ static unsigned queued, notifications, task_count, map_count;
 static bool run_cache = true;
 static int writer_mutex;
 static bool invalidate_during_copy;
-static const uint8_t *(*fast_done)(size_t, void *);
+static const uint8_t *(*fast_done)(size_t, void *, bool *);
 static void *copy_with_interrupt(void *dst, const void *src, size_t length);
 #define memcpy copy_with_interrupt
+static int64_t clock_us, reset_asserted_us;
+#define esp_timer_get_time() (++clock_us)
 
 #include "../main/spl_nand.c"
 #undef memcpy
+char bootinfo_text[BOOTINFO_SIZE];
+uint32_t bootinfo_sum;
+esp_err_t bootinfo_init(void) { return ESP_OK; }
+esp_err_t boot_logo_init(const uint8_t *base, size_t size)
+{
+    assert(base == flash_data && size == image_length);
+    return ESP_OK;
+}
+#if CONFIG_BMC_FAST_SPI_SLAVE
+#include "../main/fast_spi_slave_dma.h"
+static bool extended_tx, test_wide;
+static uint8_t wide_file[4056], short_control[2052];
+#endif
 static void *copy_with_interrupt(void *dst, const void *src, size_t length)
 {
     void *result = memcpy(dst, src, length);
@@ -47,28 +67,56 @@ esp_err_t esp_partition_mmap(const esp_partition_t *part,size_t offset,size_t si
     ++map_count;*out=flash_data;*handle=1;return ESP_OK;
 }
 #if CONFIG_BMC_FAST_SPI_SLAVE
-esp_err_t fast_spi_slave_init(uint8_t *rx, const uint8_t *(*done)(size_t,void *),void *ctx)
-{ assert(rx == rx_frame && !ctx); fast_done=done; return ESP_OK; }
+esp_err_t fast_spi_slave_init(uint8_t *rx, fast_spi_slave_done_cb_t done, void *ctx)
+{ assert(rx == rx_frame && sizeof(rx_frame) == 4056 && !ctx); fast_done=done; return ESP_OK; }
 esp_err_t fast_spi_slave_arm(const uint8_t *tx)
-{ assert(reset_level==0); transaction.tx_buffer=tx; active=&transaction; armed=true; return ESP_OK; }
+{ assert(reset_level==0 && tx==empty_frame); transaction.tx_buffer=tx; active=&transaction; armed=true; extended_tx=false; return ESP_OK; }
+static bool passive_fel_pause_allowed;
 esp_err_t fast_spi_slave_pause(void)
-{ assert(reset_level==0); active=NULL; return ESP_OK; }
+{ assert(reset_level==0 || passive_fel_pause_allowed); active=NULL; return ESP_OK; }
 #endif
 void app_ota_spi_reset(void) {}
 void bmc_runtime_reset(void) {}
-void bmc_runtime_boot_seen(void) {}
+static unsigned boot_seen_count;
+void bmc_runtime_boot_seen(void) { ++boot_seen_count; }
+bool bmc_files_spi_extended_tx(const uint8_t *frame)
+{
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    return frame == wide_file;
+#else
+    (void)frame;
+    return false;
+#endif
+}
 bool bmc_files_spi_done(const uint8_t *data, size_t bits, const uint8_t **next)
-{ (void)data; (void)bits; (void)next; return false; }
-const uint8_t *bmc_runtime_spi_done(const uint8_t *rx, size_t bits) { (void)rx; (void)bits; return NULL; }
+{
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    if (test_wide && bits == 16 * 8 && data[0] == 0x42) { *next = wide_file; return true; }
+    if (test_wide && bits == sizeof(wide_file) * 8 && data[0] == 0x43) {
+        assert(data[4055] == 0xad); *next = NULL; return true;
+    }
+#endif
+    (void)data; (void)bits; (void)next; return false;
+}
+const uint8_t *bmc_runtime_spi_done(const uint8_t *rx, size_t bits)
+{
+    static uint8_t reply[2052];
+    if (bits == 64 * 8 && !memcmp(rx, "EPCT", 4)) return reply;
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    if (test_wide && bits == sizeof(short_control) * 8 && rx[0] == 0x44) return short_control;
+#endif
+    (void)rx; (void)bits; return NULL;
+}
 const uint8_t *app_ota_spi_done(const uint8_t *rx, size_t bits) { (void)rx; (void)bits; return NULL; }
 
 int gpio_set_level(gpio_num_t pin, int level)
 {
     assert(pin == BMC_PIN_APP_RESET);
     if (level) {
+        assert(reset_level == 0 && clock_us - reset_asserted_us >= 20000);
         assert(active && armed);
         reset_releases++;
-    }
+    } else if (reset_level != 0) reset_asserted_us = clock_us;
     reset_level = level;
     return ESP_OK;
 }
@@ -94,8 +142,16 @@ esp_err_t esp_partition_read(const esp_partition_t *part, size_t offset, void *o
     return ESP_OK;
 }
 
+static unsigned trace_allocations;
+static bool fail_trace_allocation;
+
 void *heap_caps_malloc(size_t length, int flags)
 {
+    if (flags == (MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)) {
+        assert(length == SPL_NAND_TRACE_COUNT * sizeof(spl_nand_trace_t));
+        trace_allocations++;
+        return fail_trace_allocation ? NULL : malloc(length);
+    }
     assert(flags == (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     assert(length <= 4096);
     return malloc(length);
@@ -137,7 +193,7 @@ esp_err_t spi_slave_queue_reset(int host)
 }
 
 esp_err_t spi_slave_free(int host) { (void)host; return ESP_OK; }
-void vTaskDelay(int ticks) { (void)ticks; }
+void vTaskDelay(int ticks) { clock_us += (int64_t)ticks * 1000; }
 
 static void put_le32(uint8_t *p, uint32_t value)
 {
@@ -148,14 +204,36 @@ static void put_le32(uint8_t *p, uint32_t value)
 static void exchange(const uint8_t *command, size_t length, uint8_t *response)
 {
     assert(active && length * 8 <= active->length);
-    if (response)
-        memcpy(response, active->tx_buffer, length);
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    dma_descriptor_t chain[2];
+    fast_spi_set_tx_chain(chain, active->tx_buffer, extended_tx, empty_frame);
+    size_t total = 0;
+    for (dma_descriptor_t *d = chain; d; d = d->next) {
+        size_t segment = d->dw0 & 0xfff;
+        assert(segment == ((d->dw0 >> 12) & 0xfff) && (d->dw0 >> 31) == 1);
+        assert(((d->dw0 >> 30) & 1) == !d->next);
+        if (d == chain) {
+            assert(d->buffer == active->tx_buffer && segment == (extended_tx ? 4056 : 2052));
+            assert(d->next == (extended_tx ? NULL : chain + 1));
+        } else {
+            assert(d == chain + 1 && d->buffer == empty_frame && segment == 2004);
+        }
+        if (response && length > total) {
+            size_t copy = length - total < segment ? length - total : segment;
+            memcpy(response + total, d->buffer, copy);
+        }
+        total += segment;
+    }
+    assert(total == 4056);
+#else
+    if (response) memcpy(response, active->tx_buffer, length);
+#endif
     /* Model GDMA dropping an incomplete receive word. */
     memcpy(active->rx_buffer, command, length & ~(size_t)3);
     active->trans_len = length * 8;
     unsigned before = queued;
 #if CONFIG_BMC_FAST_SPI_SLAVE
-    active->tx_buffer=fast_done(length*8,NULL);
+    active->tx_buffer=fast_done(length*8,NULL,&extended_tx);
     ++queued;
 #else
     (void)fast_done;
@@ -165,13 +243,109 @@ static void exchange(const uint8_t *command, size_t length, uint8_t *response)
     if (run_cache && notifications) { notifications=0; prefetch_pages(); }
 }
 
+static bool cache_busy(void)
+{
+    const uint8_t command[] = {0x0f, 0xc0, 0xff};
+    uint8_t response[sizeof(command)];
+    exchange(command,sizeof(command),response);
+    return (response[2] & 1) != 0;
+}
+
 static void check_cache(const uint8_t *expected)
 {
     uint8_t command[4 + 2048] = { 0x0b, 0, 0, 0 };
     uint8_t response[sizeof(command)];
+    if (pending_row != INVALID_PAGE) {
+        unsigned polls = 0;
+        while (cache_busy()) assert(++polls < 8);
+    }
     exchange(command, sizeof(command), response);
     for (unsigned i = 0; i < 2048; i++)
         assert(response[4 + i] == (expected ? expected[i] : 0xff));
+}
+
+static void check_trace(void)
+{
+    const uint8_t page[] = {0x13, 0, 0, 0};
+    spl_nand_trace_t first, after;
+    assert(!trace_allocations && !spl_nand_get_trace(0, &first));
+    fail_trace_allocation = true;
+    assert(spl_nand_trace_enable(true) == ESP_ERR_NO_MEM);
+    exchange(page, sizeof(page), NULL);
+    assert(!spl_nand_get_trace(0, &first));
+    assert(spl_nand_trace_enable(false) == ESP_OK && trace_allocations == 1);
+    fail_trace_allocation = false;
+    assert(spl_nand_trace_enable(true) == ESP_OK);
+    exchange(page, sizeof(page), NULL);
+    assert(spl_nand_get_trace(0, &first) && first.bits == 32 && first.rx == 0x13);
+    assert(spl_nand_trace_enable(false) == ESP_OK);
+    exchange(page, sizeof(page), NULL);
+    assert(!spl_nand_get_trace(1, &after));
+    assert(spl_nand_get_trace(0, &after) && !memcmp(&first, &after, sizeof(after)));
+    assert(spl_nand_trace_enable(true) == ESP_OK && trace_allocations == 2);
+    exchange(page, sizeof(page), NULL);
+    assert(spl_nand_get_trace(1, &after));
+    assert(spl_nand_boot(false) == ESP_OK);
+    assert(!spl_nand_get_trace(0, &after));
+    exchange(page, sizeof(page), NULL);
+    assert(spl_nand_get_trace(0, &after));
+    assert(spl_nand_trace_enable(false) == ESP_OK);
+    assert(spl_nand_boot(false) == ESP_OK && !trace);
+    assert(!spl_nand_get_trace(0, &after));
+    puts("on-demand trace allocation, readback and reset passed");
+}
+
+static void logo_pages(unsigned base_size)
+{
+    static uint8_t asset[65536], combined[SLOT_SIZE], stock[SLOT_SIZE];
+    for (unsigned i=0;i<sizeof(asset);i++) asset[i]=(uint8_t)(i*11+5);
+    memset(stock,0xff,sizeof(stock)); memcpy(stock,flash_data,base_size);
+    strcpy(bootinfo_text, "platform=srgncity\nmodel=ArkEPassNext R0.6\nbmc_ble_mac=02:00:00:00:00:01\n");
+    memcpy(stock + BOOTINFO_OFFSET, bootinfo_text, BOOTINFO_SIZE);
+    for (unsigned i=0; i<BOOTINFO_SIZE; i+=4) bootinfo_sum += get_le32(stock+BOOTINFO_OFFSET+i);
+    put_le32(stock+12, get_le32(stock+12) + bootinfo_sum);
+    memcpy(combined,stock,sizeof(stock)); memcpy(combined+base_size,asset,sizeof(asset));
+    boot_logo_info_t info = {.gzip_len=sizeof(asset),.egon_len=base_size+sizeof(asset)};
+    put_le32(combined+16,info.egon_len); put_le32(combined+0x3c,info.gzip_len);
+    for (unsigned i=0;i<info.egon_len;i+=4)
+        info.egon_checksum+=i==12 ? CHECKSUM_STAMP : get_le32(combined+i);
+    put_le32(combined+12,info.egon_checksum);
+    assert(spl_nand_start()==ESP_OK);
+    spl_nand_logo_publish(1,asset,&info);
+    for (unsigned copy=0;copy<3;copy++) {
+        const uint8_t *expected=copy>=2 ? stock : combined;
+        unsigned size=copy>=2 ? base_size : info.egon_len;
+        unsigned pages=(size+PAGE_SIZE-1)/PAGE_SIZE;
+        for (unsigned i=0;i<pages+1;i++) {
+            unsigned page=i ? i-1 : 0, row=copy*PAGE_COUNT+page;
+            const uint8_t read[]={0x13,0,0,row};
+            exchange(read,sizeof(read),NULL);
+            if (!copy && !page) assert(spl_nand_logo_busy(1));
+            check_cache(expected+page*PAGE_SIZE);
+        }
+        assert(!spl_nand_logo_busy(1));
+    }
+    assert(!stats.cache_misses);
+    /* Let Linux own SPI0; a soft reset does not call load_frames(). Suppress
+     * the scheduler for the first two ROM pages, including the repeated header. */
+    uint8_t linux_frame[64] = {'E','P','C','T'};
+    exchange(linux_frame,sizeof(linux_frame),NULL);
+    uint8_t reset[] = {0xff};
+    exchange(reset,sizeof(reset),NULL);
+    run_cache=false;
+    unsigned pages=(info.egon_len+PAGE_SIZE-1)/PAGE_SIZE;
+    for (unsigned i=0;i<pages+1;i++) {
+        unsigned page=i ? i-1 : 0;
+        if (page==2) run_cache=true;
+        uint8_t read[]={0x13,0,0,page};
+        exchange(read,sizeof(read),NULL);
+        check_cache(combined+page*PAGE_SIZE);
+    }
+    assert(!stats.cache_misses);
+    spl_nand_logo_publish(0,NULL,&info);
+    uint8_t read[]={0x13,0,0,0};
+    exchange(read,sizeof(read),NULL); check_cache(stock);
+    puts("virtual eGON crossing half-page, maximum asset, soft reset and independent ROM default copy passed");
 }
 
 int main(int argc, char **argv)
@@ -181,12 +355,29 @@ int main(int argc, char **argv)
         flash_data[i] = (i / 2048 * 7 + i % 251) & 0xff;
     memcpy(flash_data + 4, "eGON.BT0", 8);
     unsigned image_size = argc>1 && !strcmp(argv[1],"52-pages") ? 104*1024 : 128*1024;
+    if (argc>1 && !strcmp(argv[1],"logo")) image_size=0xdc00;
+    memcpy(flash_data + BOOTINFO_OFFSET - 8, "BI01", 4);
+    put_le32(flash_data + BOOTINFO_OFFSET - 4, BOOTINFO_SIZE);
+    memset(flash_data + BOOTINFO_OFFSET, 0, BOOTINFO_SIZE);
     put_le32(flash_data + 16, image_size);
     put_le32(flash_data + 12, 0x5f0a6c39);
     uint32_t checksum = 0;
     for (unsigned i = 0; i < image_size; i += 4)
         checksum += get_le32(flash_data + i);
     put_le32(flash_data + 12, checksum);
+    if (argc>1 && !strcmp(argv[1],"logo")) { logo_pages(image_size); return 0; }
+
+    if (argc > 1 && !strcmp(argv[1], "initial-reset")) {
+        assert(spl_nand_prepare() == ESP_OK);
+        clock_us += 30000;
+        int64_t before = clock_us;
+        assert(spl_nand_boot(false) == ESP_OK);
+        assert(clock_us - before < 1000 && reset_releases == 1);
+        before = clock_us;
+        assert(spl_nand_boot(false) == ESP_OK);
+        assert(clock_us - before >= 20000 && reset_releases == 2);
+        return 0;
+    }
 
     if (argc > 1 && strcmp(argv[1], "bad-size") == 0) {
         const unsigned lengths[]={0,31,1023,1025,SLOT_SIZE+1024};
@@ -214,7 +405,7 @@ int main(int argc, char **argv)
         assert(stats.page_reads==53 && stats.cache_reads==53 && stats.cache_misses==0);
         assert(spl_nand_boot(false)==ESP_OK);
         assert(cache_tags[0]==0 && cache_tags[1]==1 && cache_tags[2]==2);
-        assert(task_count==1 && map_count==1);
+        assert(task_count==1 && map_count==0);
         puts("53 reads of 52-page SPL with repeat page zero passed");return 0;
     }
     if (argc > 1 && strcmp(argv[1], "bad-checksum") == 0) {
@@ -234,9 +425,38 @@ int main(int argc, char **argv)
     }
 
     assert(spl_nand_start() == ESP_OK);
-    assert(spl_nand_boot_slot(2) == ESP_ERR_INVALID_ARG);
-    assert(spl_nand_boot_slot(3) == ESP_ERR_INVALID_ARG);
-    assert(spl_nand_boot_slot(~0u) == ESP_ERR_INVALID_ARG);
+    if (argc > 1 && !strcmp(argv[1], "trace")) {
+        check_trace();
+        return 0;
+    }
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    if (argc > 1 && !strcmp(argv[1], "runtime-wide")) {
+        uint8_t command[4056] = {0x44}, response[4056];
+        test_wide = true;
+        memset(short_control, 0xbc, sizeof(short_control));
+        memset(wide_file, 0x9d, sizeof(wide_file));
+        exchange(command, 2052, NULL);
+        assert(!extended_tx && active->tx_buffer == short_control);
+        command[0]=0x43; command[4055]=0xad;
+        exchange(command, sizeof(command), response);
+        assert(!memcmp(response, short_control, 2052) && !memcmp(response+2052, empty_frame, 2004));
+        command[0]=0x42;
+        exchange(command, 16, NULL);
+        assert(extended_tx);
+        command[0]=0x43;
+        exchange(command, sizeof(command), response);
+        assert(!memcmp(response, wide_file, sizeof(response)) && !extended_tx);
+        command[0]=0x42; exchange(command, 16, NULL);
+        assert(extended_tx);
+        exchange(command, 1, NULL);
+        assert(boot_seen_count == 1 && !extended_tx && active->tx_buffer == busy_frame);
+        assert(fast_spi_received_bits(4056 * 8 - 1) == 4056 * 8);
+        assert(fast_spi_received_bits(2052 * 8 - 1) == 2052 * 8);
+        assert(fast_spi_received_bits(16 * 8 - 1) == 16 * 8 - 1);
+        puts("4056-byte RX, long/short TX chains, padding, and short boot reset passed");
+        return 0;
+    }
+#endif
     assert(reset_level == 1 && reset_releases == 1);
     check_cache(NULL);
     uint8_t reset[] = { 0xff };
@@ -260,23 +480,24 @@ int main(int argc, char **argv)
         unsigned row=rows[i];
         uint8_t read[]={0x13,row>>16,row>>8,row};
         exchange(read,sizeof(read),NULL);
-        check_cache(row == 511 || row == 512 ? NULL : flash_data);
+        check_cache(row == 512 ? NULL : flash_data + (row % PAGE_COUNT)*PAGE_SIZE);
     }
     assert(stats.cache_misses == 1);
     assert(spl_nand_boot(false) == ESP_OK);
     run_cache=false;
     for (unsigned row=0;row<4;++row) {
         uint8_t read[]={0x13,0,0,row};exchange(read,sizeof(read),NULL);
-        check_cache(row<3 ? flash_data+row*PAGE_SIZE : NULL);
+        if (row<3) check_cache(flash_data+row*PAGE_SIZE);
+        else assert(cache_busy() && cache_busy() && cache_busy());
     }
     assert(stats.cache_misses == 1);
     run_cache=true;
     prefetch_pages();
-    uint8_t retry[]={0x13,0,0,3};exchange(retry,sizeof(retry),NULL);
     check_cache(flash_data+3*PAGE_SIZE);
     assert(spl_nand_boot(false) == ESP_OK);
     run_cache=false;
     uint8_t page1[]={0x13,0,0,1};exchange(page1,sizeof(page1),NULL);
+    assert(cache_busy() && !cache_busy());
     uint8_t protected_page[FRAME_SIZE];memcpy(protected_page,transaction.tx_buffer,FRAME_SIZE);
     invalidate_during_copy=true;prefetch_pages();
     assert(!cache_enabled && !memcmp(protected_page,transaction.tx_buffer,FRAME_SIZE));
@@ -297,18 +518,36 @@ int main(int argc, char **argv)
     exchange(row0, sizeof(row0), NULL);
     check_cache(flash_data);
     memcpy(flash_data + SLOT_SIZE, flash_data, SLOT_SIZE);
-    flash_data[SLOT_SIZE+300]^=0x55;
+    flash_data[SLOT_SIZE+0x400]^=0x55;
     put_le32(flash_data+SLOT_SIZE+12,CHECKSUM_STAMP);
     checksum=0;
     for(unsigned i=0;i<SLOT_SIZE;i+=4) checksum+=get_le32(flash_data+SLOT_SIZE+i);
     put_le32(flash_data+SLOT_SIZE+12,checksum);
-    assert(spl_nand_boot_slot(1) == ESP_OK);
-    assert(loaded_slot == 1);
+    assert(spl_nand_boot_recovery() == ESP_OK);
     exchange(row0, sizeof(row0), NULL);
-    check_cache(flash_data + SLOT_SIZE);
-    assert(spl_nand_boot_slot(0) == ESP_OK);
-    assert(loaded_slot == 0);
-    assert(task_count==1 && map_count==1);
+    uint8_t expected_rec[2048];
+    memcpy(expected_rec, flash_data + SLOT_SIZE, sizeof(expected_rec));
+    memcpy(expected_rec + BOOTINFO_OFFSET, recovery_bootinfo_text, BOOTINFO_SIZE);
+    assert(strstr(recovery_bootinfo_text, "rescue_reason=manual") != NULL);
+    uint32_t rec_sum = checksum;
+    for (unsigned i = 0; i < BOOTINFO_SIZE; i += 4)
+        rec_sum += get_le32(expected_rec + BOOTINFO_OFFSET + i);
+    put_le32(expected_rec + 12, rec_sum);
+    check_cache(expected_rec);
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    passive_fel_pause_allowed = true;
+#endif
+    assert(reset_level == 1);
+    assert(spl_nand_arm_fel_passive() == ESP_OK);
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    passive_fel_pause_allowed = false;
+    assert(active == NULL);
+#endif
+    assert(reset_level == 1 && spl_nand_is_fel());
+    assert(spl_nand_boot(false) == ESP_OK);
+    exchange(row0, sizeof(row0), NULL);
+    check_cache(flash_data);
+    assert(task_count==1 && map_count==0);
     assert(sizeof(cache_frames)==5*2052);
     puts("bounded cache: sequential 64 pages, backtrack, repeat0, miss/retry, epoch, DMA exclusion, slot reset");
     return 0;

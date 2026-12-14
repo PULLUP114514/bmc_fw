@@ -3,8 +3,12 @@
 #include "bmc_runtime.h"
 #include "bmc_files.h"
 #include "fel_spl.h"
+#include "boot_logo.h"
+#include "bootinfo.h"
 
+#include <stdio.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "board_pins.h"
 #include "driver/spi_slave.h"
@@ -18,7 +22,6 @@
 #include "esp_intr_alloc.h"
 #include "esp_log.h"
 #include "esp_check.h"
-#include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -29,6 +32,7 @@
 #define HEADER_SIZE 4u
 #define FRAME_SIZE (HEADER_SIZE + PAGE_SIZE)
 #define CHECKSUM_STAMP 0x5f0a6c39u
+#define RESET_HOLD_MS 20
 
 static const char *TAG = "spl_nand";
 #define CACHE_COUNT 5u
@@ -38,24 +42,43 @@ static uint32_t cache_tags[CACHE_COUNT];
 static portMUX_TYPE cache_lock = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t cache_writer;
 static TaskHandle_t cache_task;
-static const uint8_t *mapped_slots, *slot_data;
-static esp_partition_mmap_handle_t mapping;
+static const uint8_t *slot_data;
 static uint32_t image_length, cache_epoch, requested_page;
+static boot_logo_info_t logo_views[3];
+static const uint8_t *logo_data[3];
+static DMA_ATTR uint8_t logo_heads[2][FRAME_SIZE];
+static unsigned desired_view, active_view, reading_view;
+static bool recovery_image, bootinfo_ready;
+static bool recovery_bootinfo_ready;
+static char recovery_bootinfo_text[BOOTINFO_SIZE];
+static uint32_t recovery_checksum;
+static uint32_t stock_checksum;
+static bool rom_window_advanced;
 static int selected_cache = -1;
 static bool cache_enabled;
 static DMA_ATTR uint8_t empty_frame[FRAME_SIZE];
+static DMA_ATTR uint8_t busy_frame[FRAME_SIZE];
+static uint32_t pending_row = INVALID_PAGE;
+static const uint8_t *pending_frame;
+#if CONFIG_BMC_FAST_SPI_SLAVE
+_Static_assert(FRAME_SIZE == FAST_SPI_SLAVE_FRAME_SIZE && BMC_FILES_BURST_FRAME_SIZE == FAST_SPI_SLAVE_MAX_SIZE,
+               "boot and runtime DMA buffer lengths must match the SPI backend");
+static DMA_ATTR uint8_t rx_frame[FAST_SPI_SLAVE_MAX_SIZE];
+#else
 static DMA_ATTR uint8_t rx_frame[FRAME_SIZE];
+#endif
 static spi_slave_transaction_t transaction;
 static volatile bool armed;
 static volatile spl_nand_stats_t stats;
 static DMA_ATTR uint8_t fel_frame[FRAME_SIZE];
 static volatile bool serve_fel;
 static bool initialized;
+static int64_t first_reset_ready_us;
 static esp_err_t image_error;
-static unsigned loaded_slot = CONFIG_BMC_SPL_SLOT;
-static volatile unsigned trace_count;
-static volatile bool trace_enabled;
-static volatile spl_nand_trace_t trace[SPL_NAND_TRACE_COUNT];
+static portMUX_TYPE trace_lock = portMUX_INITIALIZER_UNLOCKED;
+static unsigned trace_count;
+static atomic_bool trace_enabled;
+static spl_nand_trace_t *trace;
 
 static uint32_t get_le32(const uint8_t *p)
 {
@@ -63,15 +86,76 @@ static uint32_t get_le32(const uint8_t *p)
            (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static void copy_page(unsigned index, unsigned page)
+static void patch_logo_word(uint8_t *p, uint32_t v)
+{
+    memcpy(p, &v, sizeof(v));
+}
+
+static void copy_page(unsigned index, unsigned page, unsigned view)
 {
     uint8_t *frame = cache_frames[index];
     size_t offset = page * PAGE_SIZE;
-    size_t count = image_length - offset;
+    size_t count = (view ? logo_views[view].egon_len : image_length) - offset;
     if (count > PAGE_SIZE) count = PAGE_SIZE;
     memset(frame, 0xff, FRAME_SIZE);
     frame[2] = 0;
-    memcpy(frame + HEADER_SIZE, slot_data + offset, count);
+    size_t prefix = offset < image_length ? image_length - offset : 0;
+    if (prefix > count) prefix = count;
+    if (prefix) memcpy(frame + HEADER_SIZE, slot_data + offset, prefix);
+    if (!page && !recovery_image && bootinfo_ready) {
+        memcpy(frame + HEADER_SIZE + BOOTINFO_OFFSET, bootinfo_text, BOOTINFO_SIZE);
+        patch_logo_word(frame + HEADER_SIZE + 12, stock_checksum);
+    } else if (!page && recovery_image && recovery_bootinfo_ready) {
+        memcpy(frame + HEADER_SIZE + BOOTINFO_OFFSET, recovery_bootinfo_text, BOOTINFO_SIZE);
+        patch_logo_word(frame + HEADER_SIZE + 12, recovery_checksum);
+    }
+    if (prefix < count) {
+        unsigned asset = offset + prefix - image_length;
+        unsigned tail = count - prefix;
+        unsigned n = asset < logo_views[view].gzip_len ? logo_views[view].gzip_len - asset : 0;
+        if (n > tail) n = tail;
+        if (n) memcpy(frame + HEADER_SIZE + prefix, logo_data[view] + asset, n);
+        memset(frame + HEADER_SIZE + prefix + n, 0, tail - n);
+    }
+}
+
+bool spl_nand_logo_busy(unsigned slot)
+{
+    portENTER_CRITICAL(&cache_lock);
+    bool busy = slot == reading_view;
+    portEXIT_CRITICAL(&cache_lock);
+    return busy;
+}
+
+void spl_nand_logo_publish(unsigned slot, const uint8_t *gzip, const boot_logo_info_t *info)
+{
+    extern const uint8_t _binary_falcon_spl_start[];
+    xSemaphoreTake(cache_writer, portMAX_DELAY);
+    if (slot) {
+        uint8_t *head = logo_heads[slot - 1];
+        memset(head, 0xff, HEADER_SIZE);
+        head[2] = 0;
+        memcpy(head + HEADER_SIZE, _binary_falcon_spl_start, PAGE_SIZE);
+        memcpy(head + HEADER_SIZE + BOOTINFO_OFFSET, bootinfo_text, BOOTINFO_SIZE);
+        patch_logo_word(head + HEADER_SIZE + 12, info->egon_checksum);
+        patch_logo_word(head + HEADER_SIZE + 16, info->egon_len);
+        patch_logo_word(head + HEADER_SIZE + 0x3c, info->gzip_len);
+    }
+    portENTER_CRITICAL(&cache_lock);
+    logo_views[slot] = *info;
+    logo_data[slot] = gzip;
+    if (slot) {
+        for (unsigned i = 1; i < CACHE_COUNT; ++i)
+            if (cache_tags[i] / PAGE_COUNT == slot) cache_tags[i] = INVALID_PAGE;
+    }
+    desired_view = slot;
+    portEXIT_CRITICAL(&cache_lock);
+    xSemaphoreGive(cache_writer);
+}
+
+static uint32_t IRAM_ATTR page_tag(uint32_t page, unsigned view)
+{
+    return page + ((page + 1) * PAGE_SIZE > image_length ? view * PAGE_COUNT : 0);
 }
 
 static void prefetch_pages(void)
@@ -79,9 +163,12 @@ static void prefetch_pages(void)
     xSemaphoreTake(cache_writer, portMAX_DELAY);
     portENTER_CRITICAL(&cache_lock);
     uint32_t epoch = cache_epoch, page = requested_page;
+    unsigned view = active_view;
+    uint32_t length = view ? logo_views[view].egon_len : image_length;
     bool enabled = cache_enabled;
     portEXIT_CRITICAL(&cache_lock);
-    for (uint32_t wanted = page; enabled && wanted <= page + 2 && wanted * PAGE_SIZE < image_length; ++wanted) {
+    for (uint32_t wanted = page; enabled && wanted <= page + 2 && wanted * PAGE_SIZE < length; ++wanted) {
+        uint32_t tag = page_tag(wanted, view);
         portENTER_CRITICAL(&cache_lock);
         if (!cache_enabled || epoch != cache_epoch || requested_page != page) {
             portEXIT_CRITICAL(&cache_lock);
@@ -90,16 +177,16 @@ static void prefetch_pages(void)
         int available = -1;
         bool found = false;
         for (unsigned i = 0; i < CACHE_COUNT; ++i) {
-            if (cache_tags[i] == wanted) found = true;
+            if (cache_tags[i] == tag) found = true;
             if (i && (int)i != selected_cache && (cache_tags[i] == INVALID_PAGE ||
-                cache_tags[i] + 1 < page || cache_tags[i] > page + 2)) available = i;
+                cache_tags[i] % PAGE_COUNT + 1 < page || cache_tags[i] % PAGE_COUNT > page + 2)) available = i;
         }
         if (found || available < 0) { portEXIT_CRITICAL(&cache_lock); continue; }
         cache_tags[available] = INVALID_PAGE;
         portEXIT_CRITICAL(&cache_lock);
-        copy_page((unsigned)available, wanted);
+        copy_page((unsigned)available, wanted, view);
         portENTER_CRITICAL(&cache_lock);
-        if (cache_enabled && epoch == cache_epoch) cache_tags[available] = wanted;
+        if (cache_enabled && epoch == cache_epoch) cache_tags[available] = tag;
         portEXIT_CRITICAL(&cache_lock);
     }
     xSemaphoreGive(cache_writer);
@@ -118,6 +205,11 @@ static void cache_quiesce(void)
 {
     portENTER_CRITICAL(&cache_lock);
     cache_enabled = false;
+    reading_view = 0;
+    active_view = 0;
+    rom_window_advanced = false;
+    pending_row = INVALID_PAGE;
+    pending_frame = NULL;
     ++cache_epoch;
     portEXIT_CRITICAL(&cache_lock);
     if (cache_writer) {
@@ -126,29 +218,21 @@ static void cache_quiesce(void)
     }
 }
 
-static esp_err_t load_frames(unsigned slot)
+static esp_err_t load_frames(bool recovery)
 {
-    const uint8_t *data;
-    size_t capacity = SLOT_SIZE;
+    extern const uint8_t _binary_falcon_spl_start[], _binary_falcon_spl_end[];
+    const uint8_t *data = _binary_falcon_spl_start;
+    size_t capacity = _binary_falcon_spl_end - data;
 #ifdef EPASS_DISPLAY_RESCUE
-    if (slot == 2) {
+    if (recovery) {
         extern const uint8_t _binary_d1s_recovery_spl_start[], _binary_d1s_recovery_spl_end[];
         data = _binary_d1s_recovery_spl_start;
         capacity = _binary_d1s_recovery_spl_end - data;
-        if (capacity < 32 || capacity > SLOT_SIZE) return ESP_ERR_INVALID_SIZE;
-    } else
-#endif
-    {
-        if (slot >= 2) return ESP_ERR_INVALID_ARG;
-        if (!mapped_slots) {
-            const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "d1s_spl");
-            if (!part || part->size < 2 * SLOT_SIZE) return ESP_ERR_NOT_FOUND;
-            esp_err_t err = esp_partition_mmap(part, 0, 2 * SLOT_SIZE, ESP_PARTITION_MMAP_DATA,
-                                             (const void **)&mapped_slots, &mapping);
-            if (err != ESP_OK) return err;
-        }
-        data = mapped_slots + slot * SLOT_SIZE;
     }
+#else
+    if (recovery) return ESP_ERR_NOT_SUPPORTED;
+#endif
+    if (capacity < 32 || capacity > SLOT_SIZE) return ESP_ERR_INVALID_SIZE;
     cache_quiesce();
     if (!cache_writer) cache_writer = xSemaphoreCreateMutex();
     if (!cache_writer) return ESP_ERR_NO_MEM;
@@ -162,19 +246,52 @@ static esp_err_t load_frames(unsigned slot)
     esp_err_t err = ESP_ERR_INVALID_SIZE;
     if (memcmp(slot_data + 4, "eGON.BT0", 8) || image_length < 32 ||
         image_length > capacity || (image_length & 0x3ff)) goto done;
-    uint32_t checksum = 0;
-    for (unsigned i = 0; i < image_length; i += 4)
-        checksum += i == 12 ? CHECKSUM_STAMP : get_le32(slot_data + i);
-    err = ESP_ERR_INVALID_CRC;
-    if (checksum != get_le32(slot_data + 12)) goto done;
+    static const uint8_t *checked[2];
+    /* ESP-IDF verified the embedded application; the ROM validates the actual
+     * combined stream. SC8L already carries its build-time base checksum. */
+    if (!checked[recovery] && (recovery || image_length < 0x60 ||
+                              memcmp(data + 0x30, "SC8L", 4))) {
+        uint32_t checksum = 0;
+        for (unsigned i = 0; i < image_length; i += 4)
+            checksum += i == 12 ? CHECKSUM_STAMP : get_le32(slot_data + i);
+        err = ESP_ERR_INVALID_CRC;
+        if (checksum != get_le32(slot_data + 12)) goto done;
+        checked[recovery] = data;
+    }
+    if (!recovery) {
+        if (image_length < BOOTINFO_OFFSET + BOOTINFO_SIZE ||
+            memcmp(data + BOOTINFO_OFFSET - 8, "BI01", 4) ||
+            get_le32(data + BOOTINFO_OFFSET - 4) != BOOTINFO_SIZE)
+            goto done;
+        if (!bootinfo_ready) {
+            err = bootinfo_init();
+            if (err != ESP_OK) goto done;
+            stock_checksum = get_le32(data + 12) + bootinfo_sum;
+            bootinfo_ready = true;
+        }
+    } else {
+        recovery_bootinfo_ready = false;
+        if (image_length >= BOOTINFO_OFFSET + BOOTINFO_SIZE &&
+            !memcmp(data + BOOTINFO_OFFSET - 8, "BI01", 4) &&
+            get_le32(data + BOOTINFO_OFFSET - 4) == BOOTINFO_SIZE) {
+            if (!bootinfo_ready) (void)bootinfo_init();
+            if (recovery_bootinfo_text[0] == 0 && bootinfo_text[0])
+                memcpy(recovery_bootinfo_text, bootinfo_text, BOOTINFO_SIZE);
+            uint32_t sum = 0;
+            for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
+                sum += (uint32_t)(uint8_t)recovery_bootinfo_text[i] << (8 * (i % 4));
+            recovery_checksum = get_le32(data + 12) + sum;
+            recovery_bootinfo_ready = true;
+        }
+    }
+    recovery_image = recovery;
     for (unsigned i = 0; i < 3 && i * PAGE_SIZE < image_length; ++i) {
-        copy_page(i, i);
+        copy_page(i, i, 0);
         cache_tags[i] = i;
     }
     requested_page = 0;
-    loaded_slot = slot;
     err = ESP_OK;
-    ESP_LOGI(TAG, "SPL slot %u: %lu bytes, checksum OK; %u cached pages", slot,
+    ESP_LOGI(TAG, "%s: %lu bytes; %u cached pages", recovery ? "recovery" : "Falcon",
              (unsigned long)image_length, CACHE_COUNT);
 done:
     if (err != ESP_OK) image_length = 0;
@@ -182,19 +299,36 @@ done:
     return err;
 }
 
-static const uint8_t *IRAM_ATTR select_page(unsigned page)
+static const uint8_t *IRAM_ATTR select_page(unsigned row, bool begin)
 {
     const uint8_t *frame = empty_frame;
     bool notify = false;
+    unsigned page = row % PAGE_COUNT;
     portENTER_CRITICAL_ISR(&cache_lock);
     selected_cache = -1;
-    if (cache_enabled && page * PAGE_SIZE < image_length) {
-        for (unsigned i = 0; i < CACHE_COUNT; ++i) {
-            if (cache_tags[i] == page) { selected_cache = i; frame = cache_frames[i]; break; }
+    if (!page && begin) {
+        /* A transient transfer error gets one retry before the bare image. */
+        unsigned view = row < 2 * PAGE_COUNT && !recovery_image ? desired_view : 0;
+        if (view != active_view) ++cache_epoch;
+        active_view = view;
+        reading_view = view;
+    }
+    uint32_t length = active_view ? logo_views[active_view].egon_len : image_length;
+    if (cache_enabled && page * PAGE_SIZE < length) {
+        if (active_view && !page) {
+            frame = logo_heads[active_view - 1];
+        } else {
+            uint32_t tag = page_tag(page, active_view);
+            for (unsigned i = 0; i < CACHE_COUNT; ++i)
+                if (cache_tags[i] == tag) { selected_cache = i; frame = cache_frames[i]; break; }
+            if (selected_cache < 0) {
+                frame = NULL;
+                if (begin) stats.cache_misses++;
+            }
         }
-        if (selected_cache < 0) stats.cache_misses++;
         requested_page = page;
-        notify = true;
+        if (page >= 3) rom_window_advanced = true;
+        notify = begin;
     }
     portEXIT_CRITICAL_ISR(&cache_lock);
     if (notify) {
@@ -209,7 +343,31 @@ static void IRAM_ATTR unselect_page(void)
 {
     portENTER_CRITICAL_ISR(&cache_lock);
     selected_cache = -1;
+    pending_row = INVALID_PAGE;
+    pending_frame = NULL;
     portEXIT_CRITICAL_ISR(&cache_lock);
+}
+
+static void IRAM_ATTR prime_next_rom(void)
+{
+    bool notify = false;
+    portENTER_CRITICAL_ISR(&cache_lock);
+    if (cache_enabled && rom_window_advanced) {
+        /* The last completed scan can leave the cache at the end of the
+         * previous image. Rewind in idle/app time, before a watchdog reset. */
+        requested_page = 0;
+        active_view = recovery_image ? 0 : desired_view;
+        reading_view = 0;
+        ++cache_epoch;
+        rom_window_advanced = false;
+        notify = true;
+    }
+    portEXIT_CRITICAL_ISR(&cache_lock);
+    if (notify) {
+        BaseType_t wake = pdFALSE;
+        vTaskNotifyGiveFromISR(cache_task, &wake);
+        if (wake) portYIELD_FROM_ISR();
+    }
 }
 
 static void IRAM_ATTR transaction_ready(spi_slave_transaction_t *trans)
@@ -220,73 +378,95 @@ static void IRAM_ATTR transaction_ready(spi_slave_transaction_t *trans)
 
 static void IRAM_ATTR transaction_done(spi_slave_transaction_t *trans)
 {
-    if (trace_enabled && trace_count < SPL_NAND_TRACE_COUNT) {
-        unsigned n = trace_count;
-        trace[n].cycles = (uint32_t)esp_timer_get_time();
-        trace[n].bits = trans->trans_len;
-        trace[n].rx = *(uint32_t *)rx_frame;
-        trace[n].tx = *(const uint32_t *)((const uint8_t *)trans->tx_buffer + HEADER_SIZE);
-        trace_count = n + 1;
+    if (atomic_load_explicit(&trace_enabled, memory_order_relaxed)) {
+        portENTER_CRITICAL_ISR(&trace_lock);
+        if (atomic_load_explicit(&trace_enabled, memory_order_relaxed) && trace_count < SPL_NAND_TRACE_COUNT) {
+            spl_nand_trace_t *entry = &trace[trace_count++];
+            entry->cycles = (uint32_t)esp_timer_get_time();
+            entry->bits = trans->trans_len;
+            entry->rx = *(uint32_t *)rx_frame;
+            entry->tx = *(const uint32_t *)((const uint8_t *)trans->tx_buffer + HEADER_SIZE);
+        }
+        portEXIT_CRITICAL_ISR(&trace_lock);
+    }
+    size_t bits = trans->trans_len;
+    /* A short GDMA RX tail can be stale. Between PAGE_READ and READ_CACHE
+     * the ROM only sends 3-byte GET_FEATURE C0 transactions. */
+    if (pending_row != INVALID_PAGE && (bits == 24 || bits == 23)) {
+        if (!pending_frame) pending_frame = select_page(pending_row, false);
+        trans->tx_buffer = pending_frame ? pending_frame : busy_frame;
+        goto rearm;
+    }
+    if (bits == 32 && rx_frame[0] == 0x13) {
+        stats.page_reads++;
+        uint32_t row = (uint32_t)rx_frame[1] << 16 | (uint32_t)rx_frame[2] << 8 | rx_frame[3];
+        unselect_page();
+        if (row >= 8 * PAGE_COUNT)
+            trans->tx_buffer = empty_frame;
+        else if (serve_fel)
+            trans->tx_buffer = row % PAGE_COUNT == 0 ? fel_frame : empty_frame;
+        else {
+            pending_row = row;
+            pending_frame = select_page(row, true);
+            /* The first status poll observes OIP=1 while the page is armed.
+             * A cache miss holds OIP until this exact row is DMA-readable. */
+            trans->tx_buffer = busy_frame;
+        }
+        goto rearm;
+    }
+    if (pending_row != INVALID_PAGE && rx_frame[0] == 0x0b &&
+        (bits == FRAME_SIZE * 8 || bits == (FRAME_SIZE + 1) * 8)) {
+        stats.cache_reads++;
+        portENTER_CRITICAL_ISR(&cache_lock);
+        if (reading_view && selected_cache >= 0 &&
+            (requested_page + 1) * PAGE_SIZE >= logo_views[reading_view].egon_len)
+            reading_view = 0;
+        portEXIT_CRITICAL_ISR(&cache_lock);
+        unselect_page();
+        trans->tx_buffer = busy_frame;
+        goto rearm;
     }
     /* The APP can reset itself without going through our GPIO reset path. */
     if (trans->trans_len == 8) bmc_runtime_boot_seen();
     const uint8_t *file_next;
     if (bmc_files_spi_done(rx_frame, trans->trans_len, &file_next)) {
         unselect_page();
+        prime_next_rom();
         trans->tx_buffer = file_next ? file_next : empty_frame;
-#if !CONFIG_BMC_FAST_SPI_SLAVE
-        stats.queue_error = spi_slave_queue_trans_isr(SPI2_HOST, trans);
-#endif
-        return;
+        goto rearm;
     }
     const uint8_t *ota = bmc_runtime_spi_done(rx_frame, trans->trans_len);
     if (!ota) ota = app_ota_spi_done(rx_frame, trans->trans_len);
     if (ota) {
         unselect_page();
+        prime_next_rom();
         trans->tx_buffer = ota;
-#if !CONFIG_BMC_FAST_SPI_SLAVE
-        stats.queue_error = spi_slave_queue_trans_isr(SPI2_HOST, trans);
-#endif
-        return;
+        goto rearm;
     }
     size_t bytes = trans->trans_len / 8;
     /* GDMA may discard a short RX tail; ROM reset/status are identified by length. */
-    if (bytes == 1) {
-        unselect_page();
-        trans->tx_buffer = empty_frame;
-    } else if (bytes == 4 && rx_frame[0] == 0x13) {
-        stats.page_reads++;
-        uint32_t row = (uint32_t)rx_frame[1] << 16 |
-                       (uint32_t)rx_frame[2] << 8 | rx_frame[3];
-        /* ROM scans eight 128 KiB copies; all expose the selected validated slot. */
-        unselect_page();
-        trans->tx_buffer = empty_frame;
-        if (row < 8 * PAGE_COUNT) {
-            if (serve_fel)
-                trans->tx_buffer = row % PAGE_COUNT == 0 ? fel_frame : empty_frame;
-            else
-                trans->tx_buffer = select_page(row % PAGE_COUNT);
-        }
-    } else if (bytes == FRAME_SIZE && rx_frame[0] == 0x0b &&
-               rx_frame[1] == 0 && rx_frame[2] == 0) {
+    if (bytes == FRAME_SIZE && rx_frame[0] == 0x0b) {
         stats.cache_reads++;
     } else if (bytes != 3) {
-        stats.unexpected++;
+        if (bytes != 1) stats.unexpected++;
         unselect_page();
-        trans->tx_buffer = empty_frame;
+        trans->tx_buffer = busy_frame;
     }
     /* The ROM can clock the next command before a task could re-arm the slave. */
+rearm:
 #if !CONFIG_BMC_FAST_SPI_SLAVE
     stats.queue_error = spi_slave_queue_trans_isr(SPI2_HOST, trans);
 #endif
+    return;
 }
 
 #if CONFIG_BMC_FAST_SPI_SLAVE
-static const uint8_t *IRAM_ATTR fast_transaction_done(size_t bits, void *ctx)
+static const uint8_t *IRAM_ATTR fast_transaction_done(size_t bits, void *ctx, bool *extended_tx)
 {
     (void)ctx;
     transaction.trans_len = bits;
     transaction_done(&transaction);
+    *extended_tx = bmc_files_spi_extended_tx(transaction.tx_buffer);
     return transaction.tx_buffer;
 }
 #endif
@@ -295,7 +475,7 @@ esp_err_t spl_nand_prepare(void)
 {
     if (initialized)
         return ESP_ERR_INVALID_STATE;
-    gpio_set_level(BMC_PIN_APP_RESET, 0);
+    ESP_RETURN_ON_ERROR(gpio_set_level(BMC_PIN_APP_RESET, 0), TAG, "assert initial reset");
     gpio_config_t reset = {
         .pin_bit_mask = 1ULL << BMC_PIN_APP_RESET,
         .mode = GPIO_MODE_OUTPUT_OD,
@@ -303,12 +483,19 @@ esp_err_t spl_nand_prepare(void)
     esp_err_t err = gpio_config(&reset);
     if (err != ESP_OK)
         return err;
-    image_error = load_frames(CONFIG_BMC_SPL_SLOT);
+    first_reset_ready_us = esp_timer_get_time() + RESET_HOLD_MS * 1000;
+    image_error = load_frames(false);
     if (image_error != ESP_OK)
         ESP_LOGE(TAG, "SPL unavailable: %s; FEL recovery remains available", esp_err_to_name(image_error));
+    else {
+        esp_err_t logo = boot_logo_init(slot_data, image_length);
+        if (logo != ESP_OK) ESP_LOGW(TAG, "using bare srgnboot: %s", esp_err_to_name(logo));
+    }
 
     memset(empty_frame, 0xff, sizeof(empty_frame));
     empty_frame[2] = 0;
+    memcpy(busy_frame, empty_frame, sizeof(busy_frame));
+    busy_frame[2] = 1;
     memcpy(fel_frame, empty_frame, FRAME_SIZE);
     memcpy(fel_frame + HEADER_SIZE, fel_spl_image, sizeof(fel_spl_image));
 #if CONFIG_BMC_FAST_SPI_SLAVE
@@ -348,19 +535,36 @@ esp_err_t spl_nand_hold(void)
     return err;
 }
 
-esp_err_t spl_nand_boot(bool fel)
+static void reset_trace(void)
+{
+    spl_nand_trace_t *discard = NULL;
+    portENTER_CRITICAL(&trace_lock);
+    trace_count = 0;
+    if (!atomic_load_explicit(&trace_enabled, memory_order_relaxed)) {
+        discard = trace;
+        trace = NULL;
+    }
+    portEXIT_CRITICAL(&trace_lock);
+    if (discard) heap_caps_free(discard);
+}
+
+static esp_err_t boot_image(bool fel, bool recovery)
 {
     if (!initialized)
         return ESP_ERR_INVALID_STATE;
     ESP_RETURN_ON_ERROR(spl_nand_hold(), TAG, "hold reset");
-    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    /* On the first boot RESET has stayed low throughout SPI and BLE setup. */
+    bool reset_ready = !fel && !recovery && first_reset_ready_us &&
+                       esp_timer_get_time() >= first_reset_ready_us;
+    first_reset_ready_us = 0;
+    if (!reset_ready) vTaskDelay(pdMS_TO_TICKS(RESET_HOLD_MS) + 1);
 #if CONFIG_BMC_FAST_SPI_SLAVE
     ESP_RETURN_ON_ERROR(fast_spi_slave_pause(), TAG, "pause SPI");
 #else
     ESP_RETURN_ON_ERROR(spi_slave_queue_reset(SPI2_HOST), TAG, "reset SPI queue");
 #endif
     if (!fel) {
-        image_error = load_frames(loaded_slot);
+        image_error = load_frames(recovery);
         if (image_error != ESP_OK) return image_error;
     }
     app_ota_spi_reset();
@@ -370,10 +574,10 @@ esp_err_t spl_nand_boot(bool fel)
     cache_enabled = !fel;
     portEXIT_CRITICAL(&cache_lock);
     stats = (spl_nand_stats_t){0};
-    trace_count = 0;
+    reset_trace();
     armed = false;
     transaction = (spi_slave_transaction_t) {
-        .length = FRAME_SIZE * 8,
+        .length = sizeof(rx_frame) * 8,
         .tx_buffer = empty_frame,
         .rx_buffer = rx_frame,
     };
@@ -397,6 +601,11 @@ bool spl_nand_is_fel(void)
     return serve_fel;
 }
 
+esp_err_t spl_nand_boot(bool fel)
+{
+    return boot_image(fel, false);
+}
+
 esp_err_t spl_nand_start(void)
 {
     esp_err_t err = spl_nand_prepare();
@@ -410,55 +619,90 @@ void spl_nand_get_stats(spl_nand_stats_t *snapshot)
 
 bool spl_nand_get_trace(unsigned index, spl_nand_trace_t *entry)
 {
-    if (index >= trace_count) return false;
-    *entry = trace[index];
-    return true;
+    portENTER_CRITICAL(&trace_lock);
+    bool available = index < trace_count;
+    if (available) *entry = trace[index];
+    portEXIT_CRITICAL(&trace_lock);
+    return available;
 }
 
 esp_err_t spl_nand_enter_fel(void)
 {
 #if CONFIG_BMC_FAST_SPI_SLAVE
     if (!initialized) return ESP_ERR_INVALID_STATE;
+    first_reset_ready_us = 0;
     ESP_RETURN_ON_ERROR(spl_nand_hold(), TAG, "hold for FEL");
-    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    vTaskDelay(pdMS_TO_TICKS(RESET_HOLD_MS) + 1);
     ESP_RETURN_ON_ERROR(fast_spi_slave_pause(), TAG, "disable boot NAND");
     serve_fel = true;
     stats = (spl_nand_stats_t){0};
-    trace_count = 0;
+    reset_trace();
     return gpio_set_level(BMC_PIN_APP_RESET, 1);
 #else
     return spl_nand_boot(true);
 #endif
 }
 
-void spl_nand_trace_enable(bool enabled)
+esp_err_t spl_nand_arm_fel_passive(void)
 {
-    trace_enabled = enabled;
-}
-
-
-static esp_err_t boot_slot(unsigned slot)
-{
-    if (!initialized) return ESP_ERR_INVALID_ARG;
-    ESP_RETURN_ON_ERROR(spl_nand_hold(), TAG, "hold for slot switch");
-    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    if (!initialized) return ESP_ERR_INVALID_STATE;
+    cache_quiesce();
 #if CONFIG_BMC_FAST_SPI_SLAVE
-    ESP_RETURN_ON_ERROR(fast_spi_slave_pause(), TAG, "pause for slot switch");
-#else
-    ESP_RETURN_ON_ERROR(spi_slave_queue_reset(SPI2_HOST), TAG, "pause for slot switch");
+    ESP_RETURN_ON_ERROR(fast_spi_slave_pause(), TAG, "disable boot NAND");
 #endif
-    loaded_slot = slot;
-    return spl_nand_boot(false);
+    serve_fel = true;
+    return ESP_OK;
 }
 
-esp_err_t spl_nand_boot_slot(unsigned slot)
+esp_err_t spl_nand_trace_enable(bool enabled)
 {
-    return slot < 2 ? boot_slot(slot) : ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&trace_lock);
+    if (!enabled || trace) {
+        atomic_store_explicit(&trace_enabled, enabled, memory_order_relaxed);
+        portEXIT_CRITICAL(&trace_lock);
+        return ESP_OK;
+    }
+    portEXIT_CRITICAL(&trace_lock);
+    spl_nand_trace_t *buffer = heap_caps_malloc(sizeof(*trace) * SPL_NAND_TRACE_COUNT,
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buffer) return ESP_ERR_NO_MEM;
+    portENTER_CRITICAL(&trace_lock);
+    if (!trace) {
+        trace = buffer;
+        buffer = NULL;
+    }
+    atomic_store_explicit(&trace_enabled, true, memory_order_relaxed);
+    portEXIT_CRITICAL(&trace_lock);
+    if (buffer) heap_caps_free(buffer);
+    return ESP_OK;
 }
+
 
 #ifdef EPASS_DISPLAY_RESCUE
+esp_err_t spl_nand_boot_recovery_info(const char *reason, unsigned boot_attempts,
+                                      const char *ble_id, const char *ble_default_name,
+                                      bool ble_has_alias)
+{
+    if (!bootinfo_ready) (void)bootinfo_init();
+    memset(recovery_bootinfo_text, 0, sizeof(recovery_bootinfo_text));
+    const char *nul = memchr(bootinfo_text, 0, sizeof(recovery_bootinfo_text) - 1);
+    size_t base_len = nul ? (size_t)(nul - bootinfo_text) : sizeof(recovery_bootinfo_text) - 1;
+    if (base_len) memcpy(recovery_bootinfo_text, bootinfo_text, base_len);
+    size_t used = base_len;
+    if (used && recovery_bootinfo_text[used - 1] != '\n' && used + 1 < sizeof(recovery_bootinfo_text))
+        recovery_bootinfo_text[used++] = '\n';
+    (void)snprintf(recovery_bootinfo_text + used, sizeof(recovery_bootinfo_text) - used,
+                   "rescue_reason=%s\nboot_attempts=%u\nble_id=%s\nble_default_name=%s\nble_has_alias=%d\n",
+                   reason && *reason ? reason : "manual",
+                   boot_attempts,
+                   ble_id && *ble_id ? ble_id : "-",
+                   ble_default_name && *ble_default_name ? ble_default_name : "EPASS-BMC",
+                   ble_has_alias ? 1 : 0);
+    return boot_image(false, true);
+}
+
 esp_err_t spl_nand_boot_recovery(void)
 {
-    return boot_slot(2);
+    return spl_nand_boot_recovery_info("manual", 0, "-", "EPASS-BMC", false);
 }
 #endif

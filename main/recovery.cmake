@@ -7,16 +7,25 @@ if(EPASS_UOPBRIDGE_IMAGE)
     return()
 endif()
 
-set(EPASS_UOPBRIDGE_SOURCE "" CACHE PATH "Buildroot uopbridge source directory")
+set(EPASS_UOPBRIDGE_SOURCE "" CACHE PATH "uopbridge source directory")
 set(EPASS_D1S_CROSS_COMPILE "" CACHE STRING "D1s cross compiler prefix")
 get_filename_component(epass_workspace "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 if(EPASS_UOPBRIDGE_SOURCE)
     set(uopbridge_source "${EPASS_UOPBRIDGE_SOURCE}")
 else()
-    set(uopbridge_source "${epass_workspace}/buildroot-next/package/uopbridge/src")
+    set(uopbridge_source "${epass_workspace}/uopbridge")
 endif()
 if(NOT EXISTS "${uopbridge_source}/recovery/make_image.py")
     message(FATAL_ERROR "uopbridge recovery sources missing at ${uopbridge_source}. Set EPASS_UOPBRIDGE_SOURCE or provide EPASS_UOPBRIDGE_IMAGE.")
+endif()
+set(EPASS_BOOT_COMMON "" CACHE PATH "Shared D1s board boot sources")
+if(EPASS_BOOT_COMMON)
+    set(boot_common "${EPASS_BOOT_COMMON}")
+else()
+    set(boot_common "${epass_workspace}/srgnboot/boot-common")
+endif()
+if(NOT EXISTS "${boot_common}/recovery/dram.c")
+    message(FATAL_ERROR "D1s board boot sources missing at ${boot_common}. Set EPASS_BOOT_COMMON or provide EPASS_UOPBRIDGE_IMAGE.")
 endif()
 
 set(d1s_cross "${EPASS_D1S_CROSS_COMPILE}")
@@ -31,10 +40,12 @@ if(NOT d1s_cross)
 endif()
 find_program(uopbridge_make NAMES gmake make REQUIRED)
 idf_build_get_property(recovery_python PYTHON)
-set(uopbridge_inputs Makefile start.S main.c platform.h usb.c usb.h debug.c debug.h swio.c swio.h link.ld)
+set(uopbridge_inputs Makefile start.S main.c maintenance.c platform.h usb.c usb.h debug.c debug.h link.ld)
 list(TRANSFORM uopbridge_inputs PREPEND "${uopbridge_source}/")
 file(GLOB recovery_inputs LIST_DIRECTORIES FALSE CONFIGURE_DEPENDS "${uopbridge_source}/recovery/*")
-string(SHA256 recovery_key "${uopbridge_source}|${d1s_cross}")
+file(GLOB common_inputs LIST_DIRECTORIES FALSE CONFIGURE_DEPENDS
+    "${boot_common}/*" "${boot_common}/recovery/*")
+string(SHA256 recovery_key "${uopbridge_source}|${boot_common}|${d1s_cross}")
 string(SUBSTRING "${recovery_key}" 0 12 recovery_key)
 set(recovery_build "${CMAKE_CURRENT_BINARY_DIR}/uopbridge-${recovery_key}")
 set(recovery_spl "${recovery_build}/d1s-recovery-spl.bin")
@@ -42,7 +53,7 @@ add_custom_command(
     OUTPUT "${recovery_spl}"
     COMMAND "${uopbridge_make}" -C "${uopbridge_source}"
         "CROSS_COMPILE=${d1s_cross}" "PYTHON=${recovery_python}"
-        "RECOVERY_OUT=${recovery_build}" recovery
-    DEPENDS ${uopbridge_inputs} ${recovery_inputs}
+        "BOOT_COMMON=${boot_common}" "RECOVERY_OUT=${recovery_build}" "BRIDGE_OUT=${recovery_build}" recovery
+    DEPENDS ${uopbridge_inputs} ${recovery_inputs} ${common_inputs}
     COMMENT "Building D1s recovery image from uopbridge"
     VERBATIM)
