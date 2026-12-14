@@ -5,6 +5,11 @@
 
 typedef int esp_err_t;
 typedef int gpio_num_t;
+typedef struct dma_descriptor_s {
+    uint32_t dw0;
+    void *buffer;
+    struct dma_descriptor_s *next;
+} dma_descriptor_t;
 #define ESP_ERR_INVALID_ARG 7
 #define ESP_OK 0
 #define ESP_ERR_NOT_FOUND 1
@@ -17,6 +22,7 @@ typedef int gpio_num_t;
 #define ESP_PARTITION_TYPE_DATA 1
 #define MALLOC_CAP_DMA 1
 #define MALLOC_CAP_INTERNAL 2
+#define MALLOC_CAP_8BIT 4
 #define ESP_INTR_FLAG_IRAM 1
 #define ESP_INTR_FLAG_LEVEL3 2
 #define ESP_INTR_FLAG_LEVEL1 4

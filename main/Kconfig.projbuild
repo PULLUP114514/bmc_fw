@@ -4,14 +4,6 @@ menu "Board pins (ePASS NEXT BMC)"
         string "Allowed web origins (comma separated, exact matches)"
         default "https://epm.iccmc.cc,http://localhost:3000,http://127.0.0.1:3000"
 
-    config BMC_BOARD_NAME
-        string "Board identity for BLE discovery"
-        default "unknown"
-
-    config BMC_PANEL_NAME
-        string "Panel identity for BLE discovery"
-        default "unknown"
-
     comment "Defaults from epass_next/pcb/mainboard/bmc.kicad_sch (U10 ESP32-C3, R0.3)"
     comment "SPI uses GPIO matrix (MTMS/MTDI/MTCK/MTDO); native SPI pads NC"
 
@@ -102,10 +94,6 @@ menu "D1s BootROM SPI NAND"
         depends on IDF_TARGET_ESP32C3
         default y
 
-    config BMC_SPL_SLOT
-        int "Active normal 128 KiB SPL slot"
-        range 0 1
-        default 0
 endmenu
 
 menu "BMC BLE debug and recovery"

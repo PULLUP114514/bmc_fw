@@ -108,8 +108,10 @@ int main(void) {
             self.assertNotRegex(path.read_text(), r"\besp_wifi_(?:start|stop)\s*\(", str(path))
         link = (ROOT / "main/bmc_link.c").read_text()
         self.assertIn("bmc_wifi_apply(start_link, &args)", link)
-        self.assertEqual(link.count("esp_wifi_start("), 1)
-        self.assertNotIn("esp_wifi_stop(", link)
+        before = link.index("static uint8_t auto_ap_channel(void)")
+        after = link.index("static void status_json(", before)
+        self.assertNotRegex(link[:before] + link[after:], r"\besp_wifi_(?:start|stop)\s*\(")
+        self.assertEqual(link.count("auto_ap_channel()"), 1)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,10 @@ typedef struct { uint32_t custom[4]; } rtc_retain_mem_t;
 #define GPIO_MODE_INPUT_OUTPUT_OD 7
 #define GPIO_PULLUP_ENABLE 1
 #define ESP_SLEEP_WAKEUP_ALL 0
+#define ESP_SLEEP_WAKEUP_TIMER 4
 #define ESP_GPIO_WAKEUP_GPIO_LOW 0
+#define RTC_NOINIT_ATTR
+#define BMC_PASS_HOST_TEST 1
 #define pdMS_TO_TICKS(n) (n)
 #define ESP_ERROR_CHECK(e) assert((e) == ESP_OK)
 #define ESP_LOGE(tag, ...) ((void)(tag))
@@ -75,6 +78,7 @@ static int esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(uint64_t mask, in
 static void esp_deep_sleep_start(void) { longjmp(jump, 1); }
 static void esp_restart(void) { longjmp(jump, 4); }
 static int esp_task_wdt_reset(void) { return ESP_OK; }
+static uint32_t esp_random(void) { return 3000; }
 static const char *esp_err_to_name(int err) { (void)err; return "error"; }
 static void vTaskDelay(int ms)
 {

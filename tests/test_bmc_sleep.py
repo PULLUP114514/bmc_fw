@@ -11,6 +11,7 @@ class SleepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in ("esp_err.h", "sdkconfig.h", "driver/gpio.h", "bootloader_common.h",
+                         "esp_attr.h", "esp_random.h",
                          "esp_sleep.h", "esp_system.h", "esp_task_wdt.h", "esp_timer.h", "esp_log.h",
                          "freertos/FreeRTOS.h", "freertos/task.h", "esp_private/esp_clk.h", "soc/rtc.h"):
                 path = root / name

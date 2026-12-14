@@ -21,9 +21,22 @@ typedef int portMUX_TYPE;
 #define IRAM_ATTR
 #define DRAM_ATTR
 #define DMA_ATTR
+static inline bool esp_ptr_internal(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    return a > UINT32_MAX || (a >= 0x3fc80000 && a < 0x3fce0000) ||
+           (a >= 0x50000000 && a < 0x50002000);
+}
+static inline bool esp_ptr_byte_accessible(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    return a > UINT32_MAX || (a >= 0x3fc80000 && a < 0x3fd00000) ||
+           (a >= 0x50000000 && a < 0x50002000);
+}
 #define portMUX_INITIALIZER_UNLOCKED 0
-#define portENTER_CRITICAL(x) ((void)(x))
-#define portEXIT_CRITICAL(x) ((void)(x))
+static unsigned critical_depth;
+#define portENTER_CRITICAL(x) ((void)(x), ++critical_depth)
+#define portEXIT_CRITICAL(x) ((void)(x), assert(critical_depth), --critical_depth)
 #define portENTER_CRITICAL_ISR(x) ((void)(x))
 #define portEXIT_CRITICAL_ISR(x) ((void)(x))
 #define portYIELD_FROM_ISR() ((void)0)
@@ -108,7 +121,12 @@ static esp_err_t uart_set_pin(int uart, int tx, int rx, int rts, int cts)
     uart_routed = true;
     return ESP_OK;
 }
-static int gpio_get_level(gpio_num_t pin) { (void)pin; return fake_key; }
+static int fake_bridge_ready;
+static int gpio_get_level(gpio_num_t pin)
+{
+    if (pin == 18) return fake_core;
+    return pin == 10 ? !fake_bridge_ready : fake_key;
+}
 static esp_err_t gpio_set_level(gpio_num_t pin, int level)
 {
     if (pin == 18) fake_core = level;
@@ -139,8 +157,10 @@ static BaseType_t xQueueReceive(QueueHandle_t queue, void *data, unsigned timeou
     if (receive_hook) receive_hook();
     return pdTRUE;
 }
+static void (*crc_hook)(const uint8_t *, uint32_t);
 static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *data, uint32_t length)
 {
+    if (crc_hook) crc_hook(data, length);
     crc = ~crc;
     for (uint32_t i = 0; i < length; i++) {
         crc ^= data[i];

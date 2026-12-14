@@ -1,4 +1,5 @@
 #include "fast_spi_slave.h"
+#include "fast_spi_slave_dma.h"
 #include "board_pins.h"
 
 #include <stdbool.h>
@@ -18,13 +19,15 @@
 #endif
 
 static DMA_ATTR dma_descriptor_t rx_desc;
-static DMA_ATTR dma_descriptor_t tx_desc;
+static DMA_ATTR dma_descriptor_t tx_desc[2];
 static DRAM_ATTR struct {
     intr_handle_t intr;
     fast_spi_slave_done_cb_t done;
     void *ctx;
     uint8_t *rx;
     const uint8_t *tx;
+    const uint8_t *padding;
+    bool extended_tx;
     int rx_channel;
     int tx_channel;
     bool bus_allocated;
@@ -42,11 +45,9 @@ static inline __attribute__((always_inline)) void prepare_frame(void)
     spi_ll_slave_reset(hw);
     gdma_ll_rx_reset_channel(dma, state.rx_channel);
     gdma_ll_tx_reset_channel(dma, state.tx_channel);
-    const uint32_t rx_control = FAST_SPI_SLAVE_FRAME_SIZE | (1u << 30) | (1u << 31);
-    const uint32_t tx_control = rx_control | (FAST_SPI_SLAVE_FRAME_SIZE << 12);
+    const uint32_t rx_control = FAST_SPI_SLAVE_MAX_SIZE | (1u << 30) | (1u << 31);
     __builtin_memcpy(&rx_desc.dw0, &rx_control, sizeof(rx_control));
-    __builtin_memcpy(&tx_desc.dw0, &tx_control, sizeof(tx_control));
-    tx_desc.buffer = (void *)state.tx;
+    fast_spi_set_tx_chain(tx_desc, state.tx, state.extended_tx, state.padding);
     /* Publish descriptors before GDMA can fetch them. C3 has no data cache. */
     __asm__ volatile ("fence rw, rw" ::: "memory");
     spi_ll_dma_rx_fifo_reset(hw);
@@ -56,7 +57,7 @@ static inline __attribute__((always_inline)) void prepare_frame(void)
     spi_ll_outfifo_empty_clr(hw);
     spi_ll_dma_tx_enable(hw, true);
     gdma_ll_rx_set_desc_addr(dma, state.rx_channel, (uint32_t)&rx_desc);
-    gdma_ll_tx_set_desc_addr(dma, state.tx_channel, (uint32_t)&tx_desc);
+    gdma_ll_tx_set_desc_addr(dma, state.tx_channel, (uint32_t)tx_desc);
     gdma_ll_rx_start(dma, state.rx_channel);
     gdma_ll_tx_start(dma, state.tx_channel);
     spi_ll_clear_int_stat(hw);
@@ -67,20 +68,22 @@ static void IRAM_ATTR transaction_done(void *arg)
 {
     (void)arg;
     size_t bits = spi_ll_slave_get_rcv_bitlen(SPI_LL_GET_HW(SPI2_HOST));
-    if (bits == FAST_SPI_SLAVE_FRAME_SIZE * 8 - 1)
-        bits++;
+    bits = fast_spi_received_bits(bits);
     __asm__ volatile ("fence rw, rw" ::: "memory");
-    const uint8_t *next = state.done(bits, state.ctx);
-    if (next)
+    bool extended = false;
+    const uint8_t *next = state.done(bits, state.ctx, &extended);
+    if (next) {
         state.tx = next;
+        state.extended_tx = extended;
+    }
     prepare_frame();
 
 }
 
-static bool valid_buffer(const void *buffer)
+static bool valid_buffer(const void *buffer, size_t size)
 {
     return buffer && !((uintptr_t)buffer & 3) && esp_ptr_dma_capable(buffer) &&
-           esp_ptr_dma_capable((const uint8_t *)buffer + FAST_SPI_SLAVE_FRAME_SIZE - 1);
+           esp_ptr_dma_capable((const uint8_t *)buffer + size - 1);
 }
 
 void fast_spi_slave_deinit(void)
@@ -111,7 +114,7 @@ esp_err_t fast_spi_slave_init(uint8_t *rx_frame, fast_spi_slave_done_cb_t done, 
 {
     if (state.bus_allocated)
         return ESP_ERR_INVALID_STATE;
-    if (!valid_buffer(rx_frame) || !done || !esp_ptr_in_iram(done) ||
+    if (!valid_buffer(rx_frame, FAST_SPI_SLAVE_MAX_SIZE) || !done || !esp_ptr_in_iram(done) ||
         (ctx && !esp_ptr_internal(ctx)))
         return ESP_ERR_INVALID_ARG;
     esp_err_t err = spicommon_bus_alloc(SPI2_HOST, "fast SPI slave");
@@ -121,7 +124,6 @@ esp_err_t fast_spi_slave_init(uint8_t *rx_frame, fast_spi_slave_done_cb_t done, 
     state.rx = rx_frame;
     rx_desc.buffer = rx_frame;
     rx_desc.next = NULL;
-    tx_desc.next = NULL;
     state.done = done;
     state.ctx = ctx;
     err = spicommon_dma_chan_alloc(SPI2_HOST, SPI_DMA_CH_AUTO);
@@ -141,7 +143,7 @@ esp_err_t fast_spi_slave_init(uint8_t *rx_frame, fast_spi_slave_done_cb_t done, 
         .sclk_io_num = BMC_PIN_SPI_SCLK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = FAST_SPI_SLAVE_FRAME_SIZE,
+        .max_transfer_sz = FAST_SPI_SLAVE_MAX_SIZE,
     };
     err = spicommon_bus_initialize_io(SPI2_HOST, &bus, SPICOMMON_BUSFLAG_SLAVE, NULL);
     if (err != ESP_OK)
@@ -156,8 +158,8 @@ esp_err_t fast_spi_slave_init(uint8_t *rx_frame, fast_spi_slave_done_cb_t done, 
     spi_ll_slave_set_mode(hw, 0, true);
     spi_ll_enable_mosi(hw, true);
     spi_ll_enable_miso(hw, true);
-    spi_ll_slave_set_rx_bitlen(hw, FAST_SPI_SLAVE_FRAME_SIZE * 8);
-    spi_ll_slave_set_tx_bitlen(hw, FAST_SPI_SLAVE_FRAME_SIZE * 8);
+    spi_ll_slave_set_rx_bitlen(hw, FAST_SPI_SLAVE_MAX_SIZE * 8);
+    spi_ll_slave_set_tx_bitlen(hw, FAST_SPI_SLAVE_MAX_SIZE * 8);
     spi_ll_disable_int(hw);
     spi_ll_clear_int_stat(hw);
     err = esp_intr_alloc(spicommon_irqsource_for_host(SPI2_HOST),
@@ -176,10 +178,12 @@ esp_err_t fast_spi_slave_arm(const uint8_t *tx_frame)
 {
     if (!state.initialized)
         return ESP_ERR_INVALID_STATE;
-    if (!valid_buffer(tx_frame))
+    if (!valid_buffer(tx_frame, FAST_SPI_SLAVE_FRAME_SIZE))
         return ESP_ERR_INVALID_ARG;
     esp_intr_disable(state.intr);
     state.tx = tx_frame;
+    state.padding = tx_frame;
+    state.extended_tx = false;
     esp_rom_gpio_connect_in_signal(BMC_PIN_SPI_CS, spi_periph_signal[SPI2_HOST].spics_in, false);
     prepare_frame();
     spi_ll_enable_int(SPI_LL_GET_HW(SPI2_HOST));

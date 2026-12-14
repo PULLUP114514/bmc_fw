@@ -1,13 +1,50 @@
 #include "bmc_runtime_stub.h"
 #include "../main/bmc_files.c"
 #include "../main/bmc_lifecycle.c"
+#define EPASS_TOUCH_PAYLOAD 1
+const uint8_t _binary_fr4_start[2000] = {[0]=0x42,[1952]=0x21,[1999]=0x75};
+__asm__(".global _binary_fr4_end\n.set _binary_fr4_end, _binary_fr4_start + 2000");
 #include "../main/bmc_runtime.c"
 
 bool bmc_mainsys_enabled(void) { return mainsys; }
+static bool mock_ap, mock_sta, mock_ble;
+static bmc_pass_rf_tier_t mock_tier;
+bool bmc_link_ap_active(void) { return mock_ap; }
+bool bmc_link_active(void) { return mock_ap || mock_sta; }
+bool ble_debug_connected(void) { return mock_ble; }
+bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void) { return mock_tier; }
+esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capacity)
+{
+    if (strcmp(cmd, "net-info")) return ESP_ERR_INVALID_ARG;
+    snprintf(response, capacity, "wifi 0 0 0 - - - -");
+    return ESP_OK;
+}
 static bool boot_performance;
 esp_err_t bmc_pm_boot(bool active) { boot_performance = active; return ESP_OK; }
 static unsigned ready_marks;
 void bmc_recovery_mark_app_ready(void) { ready_marks++; }
+static unsigned hardware_baud = 115200;
+static esp_err_t baud_error;
+static bool uart_reset_during_change, in_fel;
+esp_err_t bmc_debug_set_uart_baud(unsigned baud)
+{
+    if (baud_error) return baud_error;
+    if (uart_reset_during_change) {
+        uart_reset_during_change = false;
+        bmc_runtime_boot_seen();
+    }
+    hardware_baud = baud;
+    return ESP_OK;
+}
+void bmc_debug_uart_brom_reset(void) { hardware_baud = 115200; }
+void bmc_debug_uart_boot_finished(void) {}
+static bool fake_in_rescue;
+static unsigned rescue_key_confirmations;
+bool bmc_debug_in_rescue(void) { return fake_in_rescue; }
+void bmc_debug_exit_rescue(void) { fake_in_rescue = false; }
+void bmc_debug_note_rescue_key(void) { ++rescue_key_confirmations; }
+bool bmc_debug_rescue_idle_eligible(void) { return true; }
+bool spl_nand_is_fel(void) { return in_fel; }
 static unsigned rescue_requests;
 void bmc_recovery_request_rescue(void) { rescue_requests++; }
 unsigned bmc_recovery_boot_attempts(void) { return 0; }
@@ -38,9 +75,9 @@ esp_err_t spl_nand_hold(void)
     if (!hold_error) bmc_runtime_reset();
     return hold_error;
 }
-esp_err_t spl_nand_boot_slot(unsigned slot)
+esp_err_t spl_nand_boot(bool fel)
 {
-    assert(slot == CONFIG_BMC_SPL_SLOT);
+    assert(!fel);
     assert(uart_routed && spi_routed);
     boots++;
     bmc_runtime_reset();
@@ -48,6 +85,9 @@ esp_err_t spl_nand_boot_slot(unsigned slot)
 }
 bool app_ota_pending(void) { return ota_active; }
 void app_ota_normal_boot(void) {}
+static uint32_t fake_pass_unread;
+void bmc_pass_note_app_awake(void) {}
+uint32_t bmc_pass_unread_count(void) { return fake_pass_unread; }
 
 static uint32_t sequence;
 static uint32_t frame[513], zero[513], response[513];
@@ -60,6 +100,7 @@ static void advance(unsigned milliseconds)
 static void fresh(void)
 {
     fake_key = 1;
+    fake_bridge_ready = false;
     fake_core = 0;
     mainsys = true;
     ota_active = false;
@@ -113,22 +154,36 @@ static void release(void)
     advance(40);
 }
 
+static esp_err_t runtime_control(const char *command, char *output, size_t size);
+
+static void send_control(const char *command, uint32_t epoch)
+{
+    make_frame(4, epoch);
+    frame[5] = strlen(command);
+    memcpy(&frame[24], command, frame[5]);
+    sign_frame();
+    send_frame();
+    memcpy(response, published, sizeof(response));
+}
+
 static void test_protocol(void)
 {
     fresh();
     assert(esp_rom_crc32_le(0, (const uint8_t *)"123456789", 9) == 0xcbf43926);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3871, .vbat_filt_mv = 3871,
-        .soc_pct = 67, .power = BAT_POWER_CHARGING, .chg = {.power_good = true}};
+        .soc_pct = 67, .power = BAT_POWER_CHARGING, .time_to_full_s = 2159, .chg = {.power_good = true}};
     bmc_runtime_battery(&sample);
     transact(1, 0);
     assert(response[4] == lifecycle.epoch && !response[5] && response[6] == 0);
     assert(response[7] == (2 | 4 | 16) && response[8] == 3871 && response[9] == 67);
+    assert(response[12] == 2160);
     assert(!strcmp((char *)&response[16], "runtime-host-v1"));
     assert(response[10] == (uint32_t)(fake_us / 1000000));
     sample.vbat_mv = 17;
     bmc_runtime_battery(&sample);
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
+    assert(response[12] == 0);
     assert(response[7] & 16);
     sample.vbat_mv = 3871;
     bmc_runtime_battery(&sample);
@@ -158,6 +213,74 @@ static void test_protocol(void)
     advance(6001);
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
+}
+
+static void test_load_and_runtime(void)
+{
+    fresh();
+    transact(2, lifecycle.epoch);
+    assert(bmc_runtime_sample_load() == 0);
+    mock_ble = true;
+    mock_tier = BMC_PASS_RF_L2;
+    assert(bmc_runtime_sample_load() == (BAT_LOAD_BLE | BAT_LOAD_SCAN));
+    mock_tier = BMC_PASS_RF_L3;
+    mock_sta = true;
+    assert(bmc_runtime_sample_load() == (BAT_LOAD_STA | BAT_LOAD_BLE));
+    mock_sta = mock_ble = false;
+    mock_ap = true;
+    ++serial;
+    assert(bmc_runtime_sample_load() == (BAT_LOAD_AP | BAT_LOAD_FILE));
+    bmc_files_set_stream_session(55);
+    assert(bmc_runtime_sample_load() == BAT_LOAD_AP);
+    ++serial;
+    assert(bmc_runtime_sample_load() == (BAT_LOAD_AP | BAT_LOAD_STREAM));
+    fake_core = 1;
+    assert(bmc_runtime_sample_load() == BAT_LOAD_APP_OFF);
+    fake_core = 0;
+    mock_ap = false;
+    mock_tier = BMC_PASS_RF_OFF;
+    bmc_files_set_stream_session(0);
+    bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3656, .vbat_filt_mv = 3656,
+        .soc_pct = 60, .estimated_ma = 340, .time_to_empty_s = 9586};
+    bmc_runtime_battery(&sample);
+    transact(1, 256);
+    assert(response[14] == 9587 && response[12] == 0);
+    char status[492];
+    bmc_runtime_status(status, sizeof(status));
+    assert(strstr(status, "bat_tte_s=9586 bat_est_ma=340"));
+    advance(6000);
+    transact(1, 256);
+    assert(!response[14]);
+    sample.chg.power_good = true;
+    bmc_runtime_battery(&sample);
+    transact(1, 256);
+    assert(!response[14]);
+}
+
+static void test_backlight_hint(void)
+{
+    fresh();
+    assert(bmc_runtime_backlight_pwm() == -1);
+    transact(1, 1);
+    assert(!response[5] && response[4] == lifecycle.epoch && bmc_runtime_backlight_pwm() == 0);
+    transact(1, 256);
+    assert(bmc_runtime_backlight_pwm() == 255);
+    make_frame(1, 17);
+    frame[512] ^= 1;
+    send_frame();
+    transact(2, lifecycle.epoch);
+    assert(bmc_runtime_backlight_pwm() == 255);
+    advance(5960);
+    assert(bmc_runtime_backlight_pwm() == -1);
+    transact(1, 17);
+    assert(bmc_runtime_backlight_pwm() == 16);
+    transact(1, 0);
+    assert(bmc_runtime_backlight_pwm() == -1);
+    transact(1, 257);
+    assert(bmc_runtime_backlight_pwm() == -1);
+    transact(1, 65);
+    bmc_runtime_reset();
+    assert(bmc_runtime_backlight_pwm() == -1);
 }
 
 static void test_shutdown_and_reset(void)
@@ -192,13 +315,16 @@ static void test_shutdown_and_reset(void)
     advance(1);
     press();
     assert(boots == 2 && mainsys);
-    advance((unsigned)(key_boot_pressed_at + 999 - fake_us / 1000));
+    bmc_runtime_set_control(runtime_control);
+    send_control("boot-screen-lit", lifecycle.epoch);
+    assert(!response[5]);
     release();
     assert(boots == 2 && mainsys && !fake_core && !lifecycle.armed && confirmed_boots == 1);
     assert(uart_direction == GPIO_MODE_OUTPUT && miso_direction == GPIO_MODE_INPUT_OUTPUT);
     assert(uart_routed && spi_routed);
     advance(10000);
     assert(boots == 2 && cuts == 2);
+    bmc_runtime_set_control(NULL);
 
     fresh();
     uint32_t epoch = lifecycle.epoch;
@@ -295,25 +421,77 @@ static void test_protected_rescue(void)
     assert(rescue_requests == 2 && !cuts);
 }
 
+static void test_usb_bridge_poweroff(void)
+{
+    fresh();
+    unsigned confirmations = rescue_key_confirmations;
+    press();
+    fake_bridge_ready = true;
+    advance(2500);
+    assert(!cuts);
+    release();
+    press();
+    advance(200);
+    release();
+    assert(!cuts && rescue_key_confirmations == confirmations);
+    press();
+    advance(1999);
+    assert(!cuts);
+    advance(1);
+    assert(cuts == 1 && lifecycle.state == BMC_APP_OFF);
+    release();
+    assert(bmc_runtime_can_sleep());
+    fake_bridge_ready = false;
+}
+
 static void test_wake_key(void)
 {
     fresh();
+    bmc_runtime_set_control(runtime_control);
     fake_key = 0;
     fake_key_age_ms = 250;
     bmc_runtime_resume_key_boot();
+    uint32_t previous_epoch = lifecycle.epoch;
     bmc_runtime_boot_seen();
     advance(1);
-    transact(2, lifecycle.epoch);
-    assert(lifecycle.armed);
-    advance((unsigned)(key_boot_pressed_at + 998 - fake_us / 1000));
+    assert(lifecycle.epoch != previous_epoch);
+    send_control("boot-screen-lit", previous_epoch);
+    assert(response[5] == 1);
+    advance(1000);
     release();
     assert(cuts == 1 && !mainsys && !confirmed_boots);
 
     fresh();
     fake_key = 0;
+    fake_key_age_ms = 400;
+    bmc_runtime_resume_key_boot();
+    fake_key = 1;
+    advance(1);
+    send_control("boot-screen-lit", lifecycle.epoch);
+    assert(!response[5] && !confirmed_boots);
+    advance(20);
+    assert(!cuts && confirmed_boots == 1);
+
+    fresh();
+    fake_key = 0;
+    fake_key_age_ms = 200;
+    bmc_runtime_resume_key_boot();
+    send_control("boot-screen-lit", lifecycle.epoch);
+    assert(!response[5]);
+    transact(2, lifecycle.epoch);
+    assert(lifecycle.armed);
+    advance(4759);
+    assert(!rescue_requests && !cuts);
+    advance(1);
+    assert(rescue_requests == 1 && !cuts);
+
+    fresh();
+    fake_key = 0;
     fake_key_age_ms = 0;
     bmc_runtime_resume_key_boot();
-    advance(4998);
+    send_control("boot-screen-lit", lifecycle.epoch);
+    assert(!response[5]);
+    advance(4978);
     fake_key = 1;
     advance(1);
     advance(1);
@@ -321,15 +499,19 @@ static void test_wake_key(void)
     advance(39);
     assert(!cuts && confirmed_boots == 1);
 
-    fresh();
-    fake_key = 0;
-    fake_key_age_ms = 200;
-    bmc_runtime_resume_key_boot();
-    transact(2, lifecycle.epoch);
-    advance(4779);
-    assert(!rescue_requests && !cuts);
-    advance(1);
-    assert(rescue_requests == 1 && !cuts);
+    for (unsigned hold_ms = BMC_KEY_NO_SPLASH_MS - 1; hold_ms <= BMC_KEY_NO_SPLASH_MS; ++hold_ms) {
+        fresh();
+        fake_key = 0;
+        fake_key_age_ms = 0;
+        bmc_runtime_resume_key_boot();
+        send_control("boot-screen-unavailable", lifecycle.epoch);
+        assert(!response[5]);
+        advance(hold_ms - 21);
+        release();
+        assert(confirmed_boots == (hold_ms == BMC_KEY_NO_SPLASH_MS));
+        assert(cuts == (hold_ms < BMC_KEY_NO_SPLASH_MS));
+    }
+    bmc_runtime_set_control(NULL);
 }
 
 static void test_failed_cut(void)
@@ -391,12 +573,18 @@ static void test_battery_status(void)
     bmc_runtime_battery(&sample);
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_valid=1 bat_mv=3871 bat_filt_mv=3860 bat_soc=67 bat_age_ms=0"));
+    assert(strstr(status, "bat_ttf_s=-1"));
+    sample.power = BAT_POWER_FULL;
+    bmc_runtime_battery(&sample);
+    bmc_runtime_status(status, sizeof(status));
+    assert(strstr(status, "bat_ttf_s=0"));
     fake_us = 5999999;
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_valid=1"));
     fake_us = 6000000;
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_valid=0 bat_mv=0 bat_filt_mv=0 bat_soc=0 bat_age_ms=6000"));
+    assert(strstr(status, "bat_ttf_s=-1"));
     for (unsigned invalid = 0; invalid < 4; invalid++) {
         bat_gauge_snapshot_t bad = sample;
         if (invalid == 0) bad.valid = false;
@@ -417,6 +605,11 @@ static void test_battery_status(void)
 }
 
 static unsigned control_calls, fel_calls;
+static unsigned bench_starts, bench_cancels;
+esp_err_t bmc_file_bench_start(void) { ++bench_starts; return ESP_OK; }
+void bmc_file_bench_cancel(void) { ++bench_cancels; }
+void bmc_file_bench_status(char *out, size_t len) { snprintf(out, len, "state=idle"); }
+void bmc_file_bench_samples(bool write, char *out, size_t len) { snprintf(out, len, "%d", write); }
 
 static esp_err_t runtime_control(const char *command, char *output, size_t size)
 {
@@ -426,14 +619,60 @@ static esp_err_t runtime_control(const char *command, char *output, size_t size)
     return ESP_OK;
 }
 
-static void send_control(const char *command, uint32_t epoch)
+static void test_boot_uart(void)
 {
-    make_frame(4, epoch);
-    frame[5] = strlen(command);
-    memcpy(&frame[24], command, frame[5]);
-    sign_frame();
-    send_frame();
-    memcpy(response, published, sizeof(response));
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    in_fel = true;
+    send_control("boot-uart-probe", lifecycle.epoch);
+    assert(response[5] && hardware_baud == 115200);
+    in_fel = false;
+    send_control("boot-uart-probe", lifecycle.epoch);
+    assert(!response[5] && !strcmp((char *)&response[24], "500000") && hardware_baud == 115200);
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(!response[5] && hardware_baud == 500000);
+    advance(100);
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(!response[5]);
+    advance(81);
+    assert(hardware_baud == 115200);
+    send_control("boot-uart-keep", lifecycle.epoch);
+    assert(response[5] && hardware_baud == 115200);
+    send_control("boot-uart-default", lifecycle.epoch);
+    assert(!response[5] && !strcmp((char *)&response[24], "115200"));
+    transact(2, lifecycle.epoch);
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(response[5] && hardware_baud == 115200);
+
+    bmc_runtime_reset();
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(!response[5]);
+    send_control("boot-uart-keep", lifecycle.epoch);
+    assert(!response[5]);
+    advance(250);
+    assert(hardware_baud == 500000);
+    bmc_runtime_boot_seen();
+    assert(hardware_baud == 115200);
+    advance(0);
+    bmc_runtime_reset();
+    send_control("boot-uart-probe", lifecycle.epoch);
+    assert(response[5]);
+    transact(2, lifecycle.epoch);
+    bmc_runtime_reset();
+    send_control("boot-uart-probe", lifecycle.epoch);
+    assert(!response[5]);
+    baud_error = ESP_ERR_NO_MEM;
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(response[5] && hardware_baud == 115200);
+    baud_error = ESP_OK;
+    transact(2, lifecycle.epoch);
+    bmc_runtime_reset();
+    uart_reset_during_change = true;
+    send_control("boot-uart-fast", lifecycle.epoch);
+    assert(response[5] && hardware_baud == 115200);
+    advance(0);
+    transact(2, lifecycle.epoch);
+    bmc_runtime_reset();
 }
 
 static void test_runtime_control(void)
@@ -444,13 +683,47 @@ static void test_runtime_control(void)
     send_control("wifi-ap", lifecycle.epoch);
     assert(!response[5] && control_calls == 1);
     assert(!strcmp((char *)&response[24], "{\"state\":\"ready\"}"));
+    const uint32_t *previous = published;
+    uint32_t previous_crc = previous[512];
+    make_frame(4, lifecycle.epoch);
+    frame[5] = 160;
+    memcpy(frame + 24, "wifi-sta ", 9);
+    memset((uint8_t *)(frame + 24) + 9, 'a', frame[5] - 9);
+    sign_frame();
+    send_frame();
+    assert(previous == dma_active && previous != published && previous_crc == previous[512] &&
+           previous_crc == esp_rom_crc32_le(0, (const uint8_t *)previous, 2048));
+    size_t end = 96 + strlen((const char *)&published[24]);
+    for (size_t i = end; i < 2048; ++i) assert(!((const uint8_t *)published)[i]);
     send_control("wifi-status", lifecycle.epoch - 1);
-    assert(response[5] == 1 && control_calls == 1);
+    assert(response[5] == 1 && control_calls == 2);
+    send_control("file-bench", lifecycle.epoch);
+    assert(response[5] == 2 && !bench_starts);
+    transact(2, lifecycle.epoch);
+    send_control("file-bench", lifecycle.epoch);
+    assert(!response[5] && bench_starts == 1 && control_calls == 2);
+    send_control("file-bench-status", lifecycle.epoch);
+    assert(!response[5] && !strcmp((char *)&response[24], "state=idle"));
+    send_control("file-bench-write-samples", lifecycle.epoch);
+    assert(!response[5] && !strcmp((char *)&response[24], "1"));
+    send_control("file-bench-read-samples", lifecycle.epoch);
+    assert(!response[5] && !strcmp((char *)&response[24], "0"));
+    unsigned cancels = bench_cancels;
+    send_control("file-bench-cancel", lifecycle.epoch);
+    assert(!response[5] && bench_cancels == cancels + 1);
+    bmc_files_allow(true);
+    send_control("stream-open 0", lifecycle.epoch);
+    assert(response[5] == 3 && !bmc_files_stream_session());
+    send_control("stream-open 42", lifecycle.epoch);
+    assert(!response[5] && bmc_files_stream_session() == 42);
+    send_control("stream-close", lifecycle.epoch);
+    assert(!response[5] && !bmc_files_stream_session());
+    bmc_files_allow(false);
     send_control("fel", lifecycle.epoch);
     assert(response[5] == 2 && !fel_calls);
     ota_active = true;
     send_control("wifi-ap", lifecycle.epoch);
-    assert(response[5] == 2 && control_calls == 1);
+    assert(response[5] == 2 && control_calls == 2);
     ota_active = false;
     make_frame(5, lifecycle.epoch);
     send_frame();
@@ -502,35 +775,98 @@ static void file_worker(void)
 
 static void cancel_file_worker(void) { delay_hook = NULL; bmc_runtime_reset(); }
 
+static void file_probe(uint32_t *probe)
+{
+    probe[0] = 0x32465342;
+    probe[1] = lifecycle.epoch;
+    probe[2] = 0;
+    probe[3] = esp_rom_crc32_le(0, (const uint8_t *)probe, 12);
+}
+
+static void file_sign(uint32_t *words, size_t size)
+{
+    words[size / 4 - 1] = esp_rom_crc32_le(0, (const uint8_t *)words, size - 4);
+}
+
+static const uint8_t *file_exchange(const uint32_t *words, size_t size)
+{
+    const uint8_t *next = NULL;
+    assert(bmc_files_spi_done((const uint8_t *)words, size * 8, &next));
+    return next;
+}
+
 static void fast_file_worker(void)
 {
     delay_hook = NULL;
-    uint32_t message[513] = {BMC_FILES_MAGIC, 1, 0, 1};
-    message[4] = lifecycle.epoch;
-    message[512] = esp_rom_crc32_le(0, (const uint8_t *)message, 2048);
-    const uint8_t *next = NULL;
-    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message)*8, &next));
-    assert(next && ((const uint32_t *)next)[5] == 8);
-    assert(!memcmp(next+100,"read",4));
-    uint32_t id = ((const uint32_t *)next)[2];
-    message[2] = id; message[3] = 2; message[5] = 8;
-    message[24] = id;
-    memcpy(&message[25],"done",4);
-    message[512] = esp_rom_crc32_le(0, (const uint8_t *)message, 2048);
-    message[512] ^= 1;
-    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message)*8, &next));
-    assert(!completed && !next);
-    message[512] ^= 1;
+    uint32_t message[7] = {0};
+    file_probe(message);
+    message[3] ^= 1;
+    assert(!file_exchange(message, 16));
+    file_probe(message);
+    message[1]++;
+    file_sign(message, 16);
+    assert(!file_exchange(message, 16));
+    file_probe(message);
+    const uint32_t *request = (const uint32_t *)file_exchange(message, 16);
+    assert(request && request[0] == 0x32465342 && request[1] == lifecycle.epoch);
+    uint32_t id = request[2];
+    assert(id && request[3] == 8 && request[4] == id);
+    assert(!memcmp(request + 5, "read", 4));
+    assert(request[6] == esp_rom_crc32_le(0, (const uint8_t *)request, 24));
+    message[5] = 1;
+    assert(!file_exchange(message, sizeof(message)));
+    message[5] = 0;
+    assert(file_exchange(message, sizeof(message)) == (const uint8_t *)request);
+    assert(file_exchange(message, 16) == (const uint8_t *)request);
+
+    message[0] = 0x32525342;
+    message[2] = message[4] = id;
+    message[3] = 8;
+    memcpy(message + 5, "done", 4);
+    file_sign(message, sizeof(message));
+    message[6] ^= 1;
+    assert(!file_exchange(message, sizeof(message)) && !completed);
+    message[1]++;
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message)) && !completed);
+    message[1]--;
     message[4]++;
-    message[512] = esp_rom_crc32_le(0, (const uint8_t *)message, 2048);
-    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message)*8, &next));
-    assert(!completed);
-    message[4]--;
-    message[512] = esp_rom_crc32_le(0, (const uint8_t *)message, 2048);
-    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message)*8, &next));
-    assert(completed && !next && !pending_length);
-    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message)*8, &next));
-    assert(!next && !memcmp(file_response,"done",4));
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message)) && !completed);
+    message[2]++;
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message)) && !completed);
+    message[2] = message[4] = id;
+    message[3] = 7;
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message)) && !completed);
+    message[3] = 8;
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message) - 4) && !completed);
+    const uint8_t *next = NULL;
+    assert(bmc_files_spi_done((const uint8_t *)message, sizeof(message) * 8 - 1, &next));
+    assert(!next && !completed);
+    assert(!file_exchange(message, sizeof(message)) && completed && !pending_length);
+    assert(!file_exchange(message, sizeof(message)) && !memcmp(file_response, "done", 4));
+}
+
+static void compact_full_file_worker(void)
+{
+    delay_hook = NULL;
+    uint32_t message[493] = {0};
+    file_probe(message);
+    const uint32_t *request = (const uint32_t *)file_exchange(message, 16);
+    assert(request && request[3] == 1951 && request[2] == request[4]);
+    for (size_t i = 20; i < 1967; ++i) assert(((const uint8_t *)request)[i] == 0x5a);
+    assert(!((const uint8_t *)request)[1967]);
+    assert(request[492] == esp_rom_crc32_le(0, (const uint8_t *)request, 1968));
+    assert(file_exchange(message, sizeof(message)) == (const uint8_t *)request);
+    message[0] = 0x32525342;
+    message[2] = message[4] = request[2];
+    message[3] = 1952;
+    memset(message + 5, 0xa5, 1948);
+    file_sign(message, sizeof(message));
+    assert(!file_exchange(message, sizeof(message)) && completed);
 }
 
 static const uint8_t *cancelled_dma;
@@ -538,10 +874,9 @@ static uint8_t cancelled_frame[BMC_FILES_FRAME_SIZE];
 static void cancel_dma_worker(void)
 {
     delay_hook = NULL;
-    uint32_t poll_frame[513] = {BMC_FILES_MAGIC,1,0,1};
-    poll_frame[4] = lifecycle.epoch;
-    poll_frame[512] = esp_rom_crc32_le(0,(const uint8_t *)poll_frame,2048);
-    assert(bmc_files_spi_done((const uint8_t *)poll_frame,sizeof(poll_frame)*8,&cancelled_dma));
+    uint32_t poll_frame[4];
+    file_probe(poll_frame);
+    cancelled_dma = file_exchange(poll_frame, sizeof(poll_frame));
     assert(cancelled_dma);
     memcpy(cancelled_frame,cancelled_dma,sizeof(cancelled_frame));
     bmc_files_cancel();
@@ -591,6 +926,12 @@ static void test_file_channel(void)
     assert(view_size==4 && !memcmp(view,"done",4));
     memset(view-BMC_FILES_HEADROOM,0x5a,BMC_FILES_HEADROOM);
     memset(view+BMC_FILES_SIZE,0xa5,BMC_FILES_TAILROOM);
+    uint32_t repeated[2] = {serial, 0xffffffff};
+    assert(bmc_files_reply((const uint8_t *)repeated, sizeof(repeated)) && !memcmp(view, "done", 4));
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    assert(view - BMC_FILES_HEADROOM == (uint8_t *)file_frames[0] ||
+           view - BMC_FILES_HEADROOM == (uint8_t *)file_frames[1]);
+#endif
     assert(bmc_files_acquire((const uint8_t *)"next",4,&other,&other_size)==ESP_ERR_INVALID_STATE);
     bmc_files_cancel();
     assert(!memcmp(view,"done",4));
@@ -607,6 +948,11 @@ static void test_file_channel(void)
     assert(bmc_files_call(large_request, sizeof(large_request), large_reply, &capacity) == ESP_OK);
     assert(capacity == sizeof(large_reply));
     for (unsigned i = 0; i < capacity; ++i) assert(large_reply[i] == 0xa5);
+    memset(large_reply, 0, sizeof(large_reply));
+    delay_hook = compact_full_file_worker;
+    assert(bmc_files_call(large_request, sizeof(large_request) - 1, large_reply, &capacity) == ESP_OK);
+    assert(capacity == sizeof(large_reply));
+    for (unsigned i = 0; i < capacity; ++i) assert(large_reply[i] == 0xa5);
     capacity = sizeof(reply);
     assert(bmc_files_call((const uint8_t *)"read", 4, reply, &capacity) == ESP_ERR_TIMEOUT);
     assert(!bmc_files_reply(file_transaction, 8));
@@ -616,19 +962,320 @@ static void test_file_channel(void)
     bmc_runtime_set_control(NULL);
 }
 
+static uint8_t source_message[12288], sink_message[12288];
+static uint32_t burst_wire[4056 / 4], test_burst_id;
+static unsigned task_crc_bytes, task_crc_pieces;
+static bool reset_during_crc;
+
+static void check_task_crc(const uint8_t *data, uint32_t length)
+{
+    assert(!critical_depth && busy && !burst.request);
+    if (length <= 20) return;
+    assert(data == source_message + task_crc_bytes);
+    task_crc_bytes += length;
+    task_crc_pieces++;
+}
+
+static void check_fetch_crc(const uint8_t *data, uint32_t length)
+{
+    assert(data == (const uint8_t *)burst_wire && length == 16);
+}
+
+static void cancel_task_crc(const uint8_t *data, uint32_t length)
+{
+    if (length < 64) return;
+    assert(data == source_message && !critical_depth && busy && !burst.request);
+    crc_hook = NULL;
+    uint32_t probe[4];
+    file_probe(probe);
+    assert(!file_exchange(probe, sizeof(probe)));
+    assert(!bmc_files_reply((const uint8_t *)&serial, sizeof(serial)));
+    bmc_files_release();
+    assert(busy);
+    if (reset_during_crc) {
+        bmc_files_epoch(file_epoch + 1);
+        bmc_files_allow(true);
+    } else {
+        bmc_files_cancel();
+    }
+}
+
+static size_t reply_piece(size_t total, size_t offset)
+{
+    size_t count = total - offset;
+    if (count > 4032) count = 4032;
+    size_t size = 24 + ((count + 3) & ~(size_t)3);
+    memset(burst_wire, 0, sizeof(burst_wire));
+    burst_wire[0] = 0x33524642;
+    burst_wire[1] = lifecycle.epoch;
+    burst_wire[2] = test_burst_id;
+    burst_wire[3] = total;
+    burst_wire[4] = offset;
+    for (size_t i = 0; i < count; ++i)
+        ((uint8_t *)(burst_wire + 5))[i] = (uint8_t)((i + offset) * 37);
+    file_sign(burst_wire, size);
+    return size;
+}
+
+static void check_burst_ack(const uint8_t *tx, size_t accepted)
+{
+    const uint32_t *ack = (const uint32_t *)tx;
+    assert(ack && ack[0] == 0x33414642 && ack[1] == lifecycle.epoch);
+    assert(ack[2] == test_burst_id && ack[3] == accepted);
+    assert(ack[4] == esp_rom_crc32_le(0, tx, 16));
+    for (size_t i = 20; i < FILE_DMA_SIZE; ++i) assert(!tx[i]);
+}
+
+static void burst_worker(void)
+{
+    delay_hook = NULL;
+    crc_hook = NULL;
+    assert(task_crc_pieces == 4 && task_crc_bytes == 12287);
+    uint32_t probe[5] = {0};
+    file_probe(probe);
+    const uint32_t *tx = (const uint32_t *)file_exchange(probe, 16);
+    assert(tx && tx[0] == 0x33514642 && tx[1] == lifecycle.epoch && tx[3] == 12287);
+    test_burst_id = tx[2];
+    assert(test_burst_id && !bmc_files_poll((uint8_t *)probe));
+    assert(file_exchange(probe, 20) == (const uint8_t *)tx);
+    size_t capacity = sizeof(sink_message);
+    assert(bmc_files_burst(source_message, 32, sink_message, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(bmc_files_call(source_message, 32, sink_message, &capacity) == ESP_ERR_INVALID_STATE);
+    for (size_t offset = 0; offset < 12287;) {
+        size_t count = 12287 - offset;
+        if (count > 4032) count = 4032;
+        size_t size = 24 + ((count + 3) & ~(size_t)3);
+        assert(tx[0] == 0x33514642 && tx[2] == test_burst_id && tx[3] == 12287 && tx[4] == offset);
+        assert(!memcmp(tx + 5, source_message + offset, count));
+        const uint8_t *bytes = (const uint8_t *)tx;
+        for (size_t i = 20 + count; i < size - 4; ++i) assert(!bytes[i]);
+        assert(tx[size / 4 - 1] == esp_rom_crc32_le(0, bytes, size - 4));
+        offset += count;
+        memset(burst_wire, 0, sizeof(burst_wire));
+        burst_wire[0] = 0x33464642;
+        burst_wire[1] = lifecycle.epoch;
+        burst_wire[2] = test_burst_id;
+        burst_wire[3] = offset;
+        file_sign(burst_wire, 20);
+        crc_hook = check_fetch_crc;
+        tx = (const uint32_t *)file_exchange(burst_wire, size);
+        crc_hook = NULL;
+    }
+    assert(!tx && file_exchange(probe, 16));
+
+    size_t size = reply_piece(12288, 4032);
+    assert(!file_exchange(burst_wire, size) && !completed);
+    size = reply_piece(12288, 0);
+    burst_wire[2]++;
+    file_sign(burst_wire, size);
+    assert(!file_exchange(burst_wire, size) && !completed);
+    burst_wire[2]--;
+    burst_wire[1]++;
+    file_sign(burst_wire, size);
+    assert(!file_exchange(burst_wire, size) && !completed);
+    size = reply_piece(12288, 0);
+    burst_wire[size / 4 - 1] ^= 1;
+    check_burst_ack(file_exchange(burst_wire, size), 4032);
+    assert(!completed && burst.received == 4032);
+    size = reply_piece(12288, 0);
+    check_burst_ack(file_exchange(burst_wire, size), 4032);
+    size = reply_piece(12287, 4032);
+    assert(!file_exchange(burst_wire, size) && !completed && burst.received == 4032);
+    for (size_t offset = 0; offset < 12288;) {
+        size = reply_piece(12288, offset);
+        size_t count = 12288 - offset;
+        if (count > 4032) count = 4032;
+        offset += count;
+        check_burst_ack(file_exchange(burst_wire, size), offset);
+        assert(completed == (offset == 12288));
+    }
+}
+
+static void cancel_burst_worker(void)
+{
+    delay_hook = NULL;
+    uint32_t probe[4];
+    file_probe(probe);
+    const uint32_t *active = (const uint32_t *)file_exchange(probe, sizeof(probe));
+    assert(active && (active == file_frames[0] || active == file_frames[1]));
+    test_burst_id = active[2];
+    size_t size = reply_piece(2017, 0);
+    assert(!file_exchange(burst_wire, size) && !completed && !burst.received);
+    size = reply_piece(33, 0);
+    ((uint8_t *)burst_wire)[53] = 1;
+    file_sign(burst_wire, size);
+    assert(!file_exchange(burst_wire, size) && !completed);
+    bmc_files_cancel();
+    size = reply_piece(33, 0);
+    assert(!file_exchange(burst_wire, size) && !completed);
+}
+
+enum verify_test { REPLAY_ONCE, BAD_UNTIL_TIMEOUT, CANCEL_VERIFY, RESET_VERIFY };
+static enum verify_test verify_case;
+static unsigned reply_attempts;
+
+static void only_ack_crc(const uint8_t *data, uint32_t length)
+{
+    assert(length == 16 && ((const uint32_t *)data)[0] == 0x33414642);
+}
+
+static void check_verify_frozen(const uint8_t *data, uint32_t length)
+{
+    if (length != 4032) return;
+    assert(!critical_depth && data == sink_message && completed && busy);
+    crc_hook = NULL;
+    uint32_t probe[4];
+    file_probe(probe);
+    assert(!file_exchange(probe, sizeof(probe)));
+    uint8_t original = sink_message[0];
+    size_t size = reply_piece(4035, 0);
+    ((uint8_t *)(burst_wire + 5))[0] ^= 0x9d;
+    file_sign(burst_wire, size);
+    check_burst_ack(file_exchange(burst_wire, size), 4035);
+    assert(sink_message[0] == original && completed);
+    if (verify_case == CANCEL_VERIFY) bmc_files_cancel();
+    if (verify_case == RESET_VERIFY) {
+        bmc_files_epoch(file_epoch + 1);
+        bmc_files_allow(true);
+    }
+}
+
+static void deferred_reply_worker(void)
+{
+    crc_hook = NULL;
+    uint32_t probe[4];
+    file_probe(probe);
+    const uint32_t *request = (const uint32_t *)file_exchange(probe, sizeof(probe));
+    assert(request && request[0] == 0x33514642 && request[1] == lifecycle.epoch);
+    assert(request[3] == 65 && !memcmp(request + 5, source_message, 65));
+    if (!reply_attempts) test_burst_id = request[2];
+    assert(request[2] == test_burst_id && !completed && !burst.received);
+    ++reply_attempts;
+    assert(reply_attempts <= 4);
+    for (size_t offset = 0; offset < 4035; offset += 4032) {
+        size_t size = reply_piece(4035, offset);
+        if (offset && (verify_case == BAD_UNTIL_TIMEOUT || (verify_case == REPLAY_ONCE && reply_attempts == 1)))
+            burst_wire[size / 4 - 1] ^= 1;
+        crc_hook = only_ack_crc;
+        const uint8_t *ack = file_exchange(burst_wire, size);
+        crc_hook = NULL;
+        check_burst_ack(ack, offset ? 4035 : 4032);
+    }
+    assert(completed);
+    fake_us += 2500000;
+    crc_hook = check_verify_frozen;
+}
+
+static void test_deferred_integrity(void)
+{
+    for (verify_case = REPLAY_ONCE; verify_case <= RESET_VERIFY; ++verify_case) {
+        fresh();
+        transact(2, lifecycle.epoch);
+        reply_attempts = 0;
+        size_t capacity = sizeof(sink_message);
+        int64_t start = fake_us;
+        delay_hook = deferred_reply_worker;
+        esp_err_t err = bmc_files_burst(source_message, 65, sink_message, &capacity);
+        delay_hook = NULL;
+        assert(!crc_hook && !busy && !burst.request && !burst.reply);
+        if (verify_case == REPLAY_ONCE) {
+            assert(err == ESP_OK && capacity == 4035 && reply_attempts == 2);
+            for (size_t i = 0; i < capacity; ++i) assert(sink_message[i] == (uint8_t)(i * 37));
+        } else if (verify_case == BAD_UNTIL_TIMEOUT) {
+            assert(err == ESP_ERR_TIMEOUT && reply_attempts == 4 && fake_us - start == 10000000);
+        } else {
+            assert(err == ESP_ERR_INVALID_STATE && reply_attempts == 1);
+        }
+    }
+}
+
+static void test_burst_channel(void)
+{
+    assert(valid_cpu_buffer((void *)0x50000000, 8192));
+    assert(!valid_cpu_buffer((void *)0x50000001, 8192));
+    assert(valid_cpu_buffer((void *)0x3fcdfff0, 16));
+    assert(!valid_cpu_buffer((void *)0x3fcdfff0, 17));
+    assert(!valid_cpu_buffer((void *)0x42000000, 16));
+    assert(!valid_cpu_buffer((void *)0x3c000000, 16));
+    assert(!valid_cpu_buffer((void *)UINTPTR_MAX, 2));
+    fresh();
+    transact(2, lifecycle.epoch);
+    for (size_t i = 0; i < sizeof(source_message); ++i) source_message[i] = (uint8_t)(i * 29);
+    size_t capacity = sizeof(sink_message);
+    assert(!bmc_files_spi_extended_tx(source_message));
+    assert(!bmc_files_spi_extended_tx(NULL));
+#if !CONFIG_BMC_FAST_SPI_SLAVE
+    assert(sizeof(file_frames[0]) == 2052 && !bmc_files_spi_extended_tx((const uint8_t *)file_frames[0]));
+    assert(bmc_files_burst(source_message, 32, sink_message, &capacity) == ESP_ERR_INVALID_SIZE);
+    capacity = 32;
+    assert(bmc_files_burst(source_message, 2029, sink_message, &capacity) == ESP_ERR_INVALID_SIZE);
+    assert(bmc_files_burst(source_message, 2028, sink_message, &capacity) == ESP_ERR_TIMEOUT);
+    return;
+#endif
+    assert(sizeof(file_frames[0]) == 4056 && bmc_files_spi_extended_tx((const uint8_t *)file_frames[0]));
+    assert(bmc_files_burst(source_message, 100, source_message + 99, &capacity) == ESP_ERR_INVALID_ARG);
+    crc_hook = check_task_crc;
+    delay_hook = burst_worker;
+    assert(bmc_files_burst(source_message, 12287, sink_message, &capacity) == ESP_OK);
+    assert(capacity == 12288 && !busy && !burst.request && !burst.reply);
+    for (size_t i = 0; i < capacity; ++i) assert(sink_message[i] == (uint8_t)(i * 37));
+    size_t size = reply_piece(12288, 12096);
+    check_burst_ack(file_exchange(burst_wire, size), capacity);
+    capacity = 100;
+    delay_hook = cancel_burst_worker;
+    assert(bmc_files_burst(source_message, 64, sink_message, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(!burst.request && !burst.reply && !busy);
+    assert(bmc_files_burst(source_message, 64, sink_message, &capacity) == ESP_ERR_TIMEOUT);
+    assert(!file_exchange(burst_wire, size) && !burst.reply && !busy);
+    for (unsigned reset = 0; reset < 2; ++reset) {
+        reset_during_crc = reset;
+        crc_hook = cancel_task_crc;
+        assert(bmc_files_burst(source_message, 4097, sink_message, &capacity) == ESP_ERR_INVALID_STATE);
+        assert(!crc_hook && !burst.request && !burst.reply && !busy && !critical_depth);
+        uint32_t probe[4];
+        file_probe(probe);
+        assert(!file_exchange(probe, sizeof(probe)));
+    }
+    test_deferred_integrity();
+}
+
+static void test_embedded_touch(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    transact(8,lifecycle.epoch);
+    assert(!response[5] && response[11]==1952 && ((uint8_t *)&response[24])[0]==0x42);
+    make_frame(8,lifecycle.epoch);
+    frame[5]=1952;
+    sign_frame();
+    send_frame();
+    const uint32_t *r = (const void *)bmc_runtime_spi_done((const uint8_t *)zero, sizeof(zero)*8);
+    assert(r && !r[5] && r[11]==48 && ((const uint8_t *)&r[24])[47]==0x75);
+    transact(2,lifecycle.epoch);
+    transact(8,lifecycle.epoch);
+    assert(response[5] && !response[11]);
+    bmc_runtime_set_control(NULL);
+}
+
 int main(void)
 {
+    test_embedded_touch();
     test_battery_status();
     test_protocol();
+    test_backlight_hint();
+    test_load_and_runtime();
     test_shutdown_and_reset();
     test_reset_during_ready();
     test_button();
     test_protected_rescue();
+    test_usb_bridge_poweroff();
     test_wake_key();
     test_failed_cut();
     test_dma_and_queue();
     test_runtime_control();
+    test_boot_uart();
     test_file_channel();
+    test_burst_channel();
     puts("BMC runtime: protocol, telemetry, readiness, shutdown, button and recovery passed");
     return 0;
 }

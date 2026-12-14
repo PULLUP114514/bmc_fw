@@ -7,9 +7,73 @@ esp_err_t bmc_wifi_stop(void) { ++stop_calls; return wifi_error; }
 esp_err_t ble_debug_stop(void) { ++stop_calls; return ble_error; }
 void bmc_recovery_request_rescue(void) { longjmp(jump, 3); }
 unsigned bmc_recovery_boot_attempts(void) { return bmc_recovery_decode(rtc.custom[0]); }
+unsigned bmc_recovery_d1s_attempts(void) { return bmc_recovery_decode_d1s(rtc.custom[0]); }
+void bmc_recovery_note_d1s_failure(void)
+{
+    unsigned c3 = bmc_recovery_decode(rtc.custom[0]);
+    unsigned d1s = bmc_recovery_decode_d1s(rtc.custom[0]);
+    if (d1s < 15u) ++d1s;
+    rtc.custom[0] = bmc_recovery_encode_pair(c3, d1s);
+}
 esp_err_t bq25601_init(void) { ++charge_calls; return charge_error; }
 esp_err_t bq25601_set_otg(bool enable) { assert(!enable); ++charge_calls; return charge_error; }
 esp_err_t bq25601_read_status(bq25601_status_t *s) { memset(s, 0, sizeof(*s)); return charge_error; }
+
+static bool pass_configured;
+static bmc_pass_mode_t pass_mode = BMC_PASS_AUTO;
+static uint32_t pass_pocket_ms;
+static int fake_soc = 80;
+static bool fake_vbus;
+static unsigned pulse_calls;
+static bool press_key_during_pulse;
+
+void bmc_pass_init(bool fast_wake) { (void)fast_wake; }
+void bmc_pass_advance_time(uint32_t delta_ms, bool in_pocket)
+{
+    if (in_pocket) pass_pocket_ms += delta_ms;
+}
+bool bmc_pass_is_configured(void) { return pass_configured; }
+bmc_pass_mode_t bmc_pass_get_mode(void) { return pass_mode; }
+bool bmc_pass_pocket_allowed(int bat_soc_pct, bool vbus_present, bool bat_valid)
+{
+    if (!pass_configured || pass_mode != BMC_PASS_AUTO || pass_pocket_ms >= BMC_PASS_POCKET_LIMIT_MS)
+        return false;
+    if (!vbus_present && bat_valid && bat_soc_pct < BMC_PASS_MIN_SOC_PCT)
+        return false;
+    return true;
+}
+uint64_t bmc_pass_next_pocket_sleep_us(uint32_t random_word)
+{
+    return (25000ULL + (random_word % 6001u)) * 1000ULL;
+}
+esp_err_t bat_gauge_init(void) { return ESP_OK; }
+esp_err_t bat_gauge_update(bat_gauge_snapshot_t *out, int backlight_pwm, unsigned flags)
+{
+    assert(backlight_pwm == -1);
+    assert(flags == BAT_LOAD_APP_OFF);
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    out->soc_pct = fake_soc;
+    out->chg.power_good = fake_vbus;
+    return ESP_OK;
+}
+void bmc_runtime_pocket_battery(int *soc_pct, bool *vbus_present, bool *valid)
+{
+    *soc_pct = fake_soc;
+    *vbus_present = fake_vbus;
+    *valid = true;
+}
+void ble_debug_pocket_pulse(bool (*abort_requested)(void))
+{
+    /* Both power rails must remain off throughout pocket BLE wakeup. */
+    assert(levels[18] == 1 && levels[19] == 1 && levels[3] == 0);
+    ++pulse_calls;
+    now_ms += 260;
+    if (press_key_during_pulse) {
+        levels[0] = 0;
+        assert(abort_requested && abort_requested());
+    }
+}
 
 static void fresh(void)
 {
@@ -27,6 +91,14 @@ static void fresh(void)
     timer_us = wake_mask = 0;
     now_ms = 0;
     key_release_ms = retry_exit_ms = UINT64_MAX;
+    pass_configured = false;
+    pass_mode = BMC_PASS_AUTO;
+    pass_pocket_ms = 0;
+    fake_soc = 80;
+    fake_vbus = false;
+    pulse_calls = 0;
+    press_key_during_pulse = false;
+    pocket_rtc_tick = pocket_rtc_tick_inv = 0;
     rtc.custom[0] = bmc_recovery_encode(0);
     rtc.custom[3] = BMC_SLEEP_BOOTLOADER_MAGIC;
     bootloader_ready = true;
@@ -95,7 +167,8 @@ int main(void)
     assert(bmc_sleep_key_elapsed_ms() == 0);
     assert(!held[18] && !held[19] && !held[21]);
     bmc_sleep_confirm_key_boot(false);
-    assert(!bmc_sleep_key_pending(rtc.custom) && bmc_recovery_boot_attempts() == 1);
+    assert(!bmc_sleep_key_pending(rtc.custom) && bmc_recovery_d1s_attempts() == 1 &&
+           bmc_recovery_boot_attempts() == 0);
     fresh();
     levels[0] = 0;
     assert(bmc_sleep_boot());
@@ -151,5 +224,33 @@ int main(void)
     ready = true;
     bmc_sleep_poll();
     assert(!stop_calls && !charge_calls && !strcmp(phase, "bootloader_required"));
-    puts("sleep host: charging/key/combined wake, holds, IRQ fallback, retry, RTC and rescue PASS");
+
+    /* StreetPass 24h pocket mode tests */
+    fresh();
+    pass_configured = true;
+    ready = true;
+    expect_sleep(bmc_sleep_poll);
+    assert(timer_us == 28000000ULL && pulse_calls == 0);
+
+    /* Timer wake runs BLE pulse with rails off and re-arms timer */
+    cause = 1u << ESP_SLEEP_WAKEUP_TIMER;
+    now_ms = 28000;
+    expect_sleep(wake);
+    assert(pulse_calls == 1 && timer_us == 28000000ULL && pass_pocket_ms == 28260);
+
+    /* Low battery (<15%) disables pocket timer wakeup */
+    fake_soc = 12;
+    now_ms += 28000;
+    expect_sleep(wake);
+    assert(pulse_calls == 1 && timer_us == 0);
+
+    /* Power button pressed mid-pulse immediately transitions into D1s key boot */
+    fresh();
+    pass_configured = true;
+    cause = 1u << ESP_SLEEP_WAKEUP_TIMER;
+    press_key_during_pulse = true;
+    assert(bmc_sleep_boot());
+    assert(pulse_calls == 1 && bmc_sleep_key_pending(rtc.custom) && !held[18] && !held[19]);
+
+    puts("sleep host: charging/key/combined wake, holds, IRQ fallback, retry, RTC, pocket BLE and rescue PASS");
 }

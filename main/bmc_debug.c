@@ -1,13 +1,21 @@
 #include "bmc_debug.h"
+#include "ble_sec.h"
+#include "bmc_pass.h"
+#include "bootinfo.h"
+#include "bmc_time.h"
 #include "ble_debug.h"
 #include "board_pins.h"
 #include "spl_nand.h"
 #include "app_ota.h"
 #include "bmc_ota.h"
 #include "bmc_link.h"
+#include "bmc_tcp.h"
+#include "bmc_files.h"
+#include "bmc_recovery.h"
 #include "bq25601.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "bmc_runtime.h"
@@ -22,6 +30,7 @@
 #include "esp_task_wdt.h"
 #include "esp_system.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -29,25 +38,34 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "soc/soc.h"
+#include "soc/uart_reg.h"
 #include "soc/efuse_reg.h"
 #include "soc/rtc_cntl_reg.h"
 
 static const char *TAG = "bmc_debug";
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t uart_history[16384], log_history[8192];
+static uint8_t uart_history[4096], log_history[4096];
 struct history {
     uint8_t *data;
     size_t capacity;
-    uint64_t head, cursor, lost;
+    uint64_t head, cursor, lost, first;
 };
-static struct history uart_log = {uart_history, sizeof(uart_history), 0, 0, 0};
-static struct history bmc_log = {log_history, sizeof(log_history), 0, 0, 0};
+static struct history uart_log = {.data = uart_history, .capacity = sizeof(uart_history)};
+static struct history bmc_log = {.data = log_history, .capacity = sizeof(log_history)};
+static bool release_uart_history;
+static uint32_t uart_default_divider;
 static int64_t download_at;
+#ifdef EPASS_DISPLAY_RESCUE
+static int64_t bridge_at;
+#endif
 static bool reset_d1_on_download;
 static bool fel_default, held = true, boot_decided;
 static SemaphoreHandle_t control_lock;
 static bool self_ota_active;
 static bool sleep_preparing;
+static bool rescue_mode;
+static int64_t normal_boot_started_ms;
+static int64_t disconnect_at_us;
 static esp_err_t spi_error = ESP_ERR_INVALID_STATE;
 
 static void append(struct history *h, const uint8_t *data, size_t len)
@@ -64,6 +82,7 @@ static void append(struct history *h, const uint8_t *data, size_t len)
     memcpy(h->data + pos, data, first);
     memcpy(h->data, data + first, len - first);
     h->head += len;
+    if (h->head - h->first > h->capacity) h->first = h->head - h->capacity;
 
     portEXIT_CRITICAL(&lock);
 }
@@ -80,7 +99,7 @@ static int log_output(const char *format, va_list args)
 static void replay(struct history *h)
 {
     portENTER_CRITICAL(&lock);
-    h->cursor = h->head > h->capacity ? h->head - h->capacity : 0;
+    h->cursor = h->first;
     portEXIT_CRITICAL(&lock);
 }
 
@@ -90,10 +109,9 @@ static void send_history(struct history *h, esp_err_t (*publish)(const uint8_t *
     size_t maximum = ble_debug_mtu() > 3 ? ble_debug_mtu() - 3 : 20;
     if (maximum > sizeof(bytes)) maximum = sizeof(bytes);
     portENTER_CRITICAL(&lock);
-    if (h->head - h->cursor > h->capacity) {
-        uint64_t next = h->head - h->capacity;
-        h->lost += next - h->cursor;
-        h->cursor = next;
+    if (h->cursor < h->first) {
+        h->lost += h->first - h->cursor;
+        h->cursor = h->first;
     }
     uint64_t cursor = h->cursor;
     size_t n = h->head - cursor;
@@ -108,6 +126,56 @@ static void send_history(struct history *h, esp_err_t (*publish)(const uint8_t *
         if (h->cursor == cursor) h->cursor += n;
         portEXIT_CRITICAL(&lock);
     }
+}
+
+static void resize_uart_history(uint8_t *next, size_t capacity)
+{
+    struct history *h = &uart_log;
+    portENTER_CRITICAL(&lock);
+    uint8_t *old = h->data;
+    if (h->head - h->first > capacity) h->first = h->head - capacity;
+    for (uint64_t at = h->first; at < h->head;) {
+        size_t src = at & (h->capacity - 1), dst = at & (capacity - 1);
+        size_t count = h->head - at;
+        if (count > h->capacity - src) count = h->capacity - src;
+        if (count > capacity - dst) count = capacity - dst;
+        memcpy(next + dst, old + src, count);
+        at += count;
+    }
+    h->capacity = capacity;
+    h->data = next;
+    portEXIT_CRITICAL(&lock);
+    if (old != uart_history) free(old);
+}
+
+void bmc_debug_uart_boot_finished(void)
+{
+    release_uart_history = true;
+}
+
+void IRAM_ATTR bmc_debug_uart_brom_reset(void)
+{
+    /* Both rates use the same XTAL prescaler. BROM may reset D1s while the
+     * control task is busy, so restore the UART divider before the next SPL. */
+    if (uart_default_divider)
+        REG_WRITE(UART_CLKDIV_REG(0), uart_default_divider);
+}
+
+esp_err_t bmc_debug_set_uart_baud(unsigned baud)
+{
+    /* The ~16 KiB Linux boot burst can outrun a connected BLE subscriber.
+     * Return the extra history to Wi-Fi once its pending tail fits again. */
+    if (baud == 500000 && uart_log.data == uart_history) {
+        const size_t capacity = 32768;
+        uint8_t *next = malloc(capacity);
+        if (!next) return ESP_ERR_NO_MEM;
+        resize_uart_history(next, capacity);
+    }
+    release_uart_history = true;
+    esp_err_t err = uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(30) + 1);
+    if (err == ESP_OK) err = uart_set_baudrate(UART_NUM_0, baud);
+    if (err == ESP_OK && baud == 500000) release_uart_history = false;
+    return err;
 }
 
 static esp_err_t persist_mode(bool fel)
@@ -135,7 +203,11 @@ static bool escape_identity(const char *source, char *out, size_t capacity)
 {
     size_t used = 0;
     for (const unsigned char *p = (const unsigned char *)source; *p; ++p) {
-        if (*p < 32 || *p == '"' || *p == '\\') {
+        if (*p == '"' || *p == '\\') {
+            if (capacity - used < 3) return false;
+            out[used++] = '\\';
+            out[used++] = *p;
+        } else if (*p < 32) {
             if (capacity - used < 7) return false;
             used += snprintf(out + used, capacity - used, "\\u%04x", *p);
         } else {
@@ -147,23 +219,22 @@ static bool escape_identity(const char *source, char *out, size_t capacity)
     return true;
 }
 
-static esp_err_t run_command(const char *request, char *response, size_t capacity)
+static esp_err_t run_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
 {
     if (!strcmp(request, "device-info")) {
         uint8_t mac[6];
         esp_err_t result = esp_read_mac(mac, ESP_MAC_BT);
         if (result != ESP_OK) return result;
-        char board[97], panel[97], version[193];
-        if (!escape_identity(CONFIG_BMC_BOARD_NAME, board, sizeof(board)) ||
-            !escape_identity(CONFIG_BMC_PANEL_NAME, panel, sizeof(panel)) ||
+        char model[EPASS_MODEL_MAX * 2 + 1], version[193];
+        if (!escape_identity(boot_model, model, sizeof(model)) ||
             !escape_identity(esp_app_get_description()->version, version, sizeof(version)))
             return ESP_ERR_INVALID_SIZE;
         int n = snprintf(response, capacity,
-            "{\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"model\":\"ePass NEXT\","
-            "\"board\":\"%s\",\"panel\":\"%s\",\"bmc_version\":\"%s\","
-            "\"capabilities\":{\"wifi\":true,\"files\":true,\"devinfo\":true,\"reload_assets\":true}}",
+            "{\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"model\":\"%s\","
+            "\"platform\":\"" EPASS_PLATFORM "\",\"bmc_version\":\"%s\","
+            "\"capabilities\":{\"wifi\":true,\"wifi_ap_owned\":true,\"wifi_ap_channel\":true,\"files\":true,\"devinfo\":true,\"reload_assets\":true}}",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-            board, panel, version);
+            model, version);
         return n < 0 || (size_t)n >= capacity ? ESP_ERR_INVALID_SIZE : ESP_OK;
     }
     if (sleep_preparing && strcmp(request, "power-status")) {
@@ -187,20 +258,42 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
         return err;
     }
     if (self_ota_active && strcmp(request, "status") && strcmp(request, "power-status") &&
-        strcmp(request, "wifi-status") && strcmp(request, "ota-status") && strcmp(request, "charger-status")) {
+        strcmp(request, "wifi-status") && strcmp(request, "wifi-stop") && strcmp(request, "wifi-stop-owned") &&
+        strcmp(request, "ota-status") && strcmp(request, "charger-status")) {
         snprintf(response, capacity, "BMC firmware update in progress");
         return ESP_ERR_INVALID_STATE;
     }
     if (bmc_ota_committed() && strcmp(request, "status") && strcmp(request, "power-status") &&
-        strcmp(request, "wifi-status") && strcmp(request, "ota-status") && strcmp(request, "charger-status") &&
+        strcmp(request, "wifi-status") && strcmp(request, "wifi-stop") && strcmp(request, "wifi-stop-owned") &&
+        strcmp(request, "ota-status") && strcmp(request, "charger-status") &&
         strcmp(request, "ota-finish") && strcmp(request, "ota-reboot")) {
         snprintf(response, capacity, "BMC image committed; use ota-reboot");
         return ESP_ERR_INVALID_STATE;
     }
+    if (!strncmp(request, "bootinfo-set ", 13))
+        return bootinfo_set(request + 13, response, capacity);
+    if (!strncmp(request, "time-", 5) || !strncmp(request, "time ", 5) || !strncmp(request, "date ", 5))
+        return bmc_time_command(request, response, capacity);
     if (!strcmp(request, "pm-status") || !strncmp(request, "pm ", 3))
         return bmc_pm_command(request, response, capacity);
     if (!strcmp(request, "ble-adv-status") || !strncmp(request, "ble-adv ", 8))
         return ble_debug_adv_command(request, response, capacity);
+    if (!strncmp(request, "ble-pass-", 9))
+        return bmc_pass_command(request, response, capacity);
+    if (!strncmp(request, "ble-pair-", 9) || !strcmp(request, "ble-bonds") ||
+        !strncmp(request, "ble-unpair ", 11) || !strcmp(request, "ble-name") ||
+        !strcmp(request, "ble-name-set") || !strncmp(request, "ble-name-set ", 13)) {
+        bool disc = false;
+        int rc = ble_sec_command(ble_owner != 0, ble_owner,
+                                 (uint64_t)(esp_timer_get_time() / 1000),
+                                 request, response, capacity, &disc);
+        if (rc == 0 && disc) {
+            portENTER_CRITICAL(&lock);
+            disconnect_at_us = esp_timer_get_time() + 250000;
+            portEXIT_CRITICAL(&lock);
+        }
+        return rc == 0 ? ESP_OK : ESP_ERR_INVALID_ARG;
+    }
     if (!strcmp(request, "otg-on") || !strcmp(request, "otg-off")) {
         bool enable = !strcmp(request, "otg-on");
         err = bq25601_set_otg(enable);
@@ -209,6 +302,14 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
         else
             snprintf(response, capacity, "%s: %s", request, esp_err_to_name(err));
         return err;
+    }
+    if (!strcmp(request, "charger-input 1000") || !strcmp(request, "charger-input 500")) {
+        err = bq25601_set_input_ma(!strcmp(request, "charger-input 1000") ? 1000 : 500);
+        if (err != ESP_OK) {
+            snprintf(response, capacity, "charger input: %s", esp_err_to_name(err));
+            return err;
+        }
+        request = "charger-status";
     }
     if (!strcmp(request, "charger-status")) {
         bq25601_config_t c;
@@ -233,7 +334,7 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
         used = strlen(response);
         snprintf(response + used, capacity - used, " sleep_block=%s",
                  self_ota_active || app_ota_pending() ? "ota" :
-                 download_at ? "rescue" : bmc_runtime_can_sleep() ? "none" : "lifecycle_or_key");
+                 download_at || rescue_mode ? "rescue" : bmc_runtime_can_sleep() ? "none" : "lifecycle_or_key");
         return ESP_OK;
     }
     if (!strcmp(request, "boot") || !strcmp(request, "fel") ||
@@ -241,7 +342,7 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
         !strcmp(request, "c3-download") || !strcmp(request, "rescue-download"))
         boot_decided = true;
     if (!strncmp(request, "wifi-", 5))
-        return bmc_link_command(request, response, capacity);
+        return bmc_link_ble_command(ble_owner, request, response, capacity);
     if (!strcmp(request, "ota") || !strncmp(request, "ota-", 4)) {
         if (strcmp(request, "ota-status")) boot_decided = true;
         return app_ota_command(request, response, capacity);
@@ -256,8 +357,10 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
         portENTER_CRITICAL(&lock);
         uint64_t rx = uart_log.head, lost = uart_log.lost, logs = bmc_log.head;
         portEXIT_CRITICAL(&lock);
+        uint32_t baud = 0;
+        uart_get_baudrate(UART_NUM_0, &baud);
         snprintf(response, capacity,
-                 "mode=%s held=%d spi=%s page=%lu cache=%lu unexpected=%lu cache_miss=%lu queue=%s uart=%llu lost=%llu log=%llu ble_drop=%lu heap_free=%lu heap_largest=%lu reset_reason=%d",
+                 "mode=%s held=%d spi=%s page=%lu cache=%lu unexpected=%lu cache_miss=%lu queue=%s uart=%llu lost=%llu log=%llu ble_drop=%lu heap_free=%lu heap_largest=%lu reset_reason=%d uart_baud=%lu",
                  fel_default ? "fel" : "spl", held, esp_err_to_name(spi_error),
                  (unsigned long)s.page_reads, (unsigned long)s.cache_reads,
                  (unsigned long)s.unexpected, (unsigned long)s.cache_misses, esp_err_to_name(s.queue_error),
@@ -265,13 +368,14 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
                  (unsigned long long)logs, (unsigned long)ble_debug_dropped(),
                  (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (int)esp_reset_reason());
+                 (int)esp_reset_reason(), (unsigned long)baud);
         return ESP_OK;
     }
     if (!strcmp(request, "trace-on") || !strcmp(request, "trace-off")) {
-        spl_nand_trace_enable(!strcmp(request, "trace-on"));
-        snprintf(response, capacity, "%s", request);
-        return ESP_OK;
+        err = spl_nand_trace_enable(!strcmp(request, "trace-on"));
+        if (err == ESP_OK) snprintf(response, capacity, "%s", request);
+        else snprintf(response, capacity, "%s: %s", request, esp_err_to_name(err));
+        return err;
     }
     if (!strncmp(request, "trace ", 6)) {
         unsigned index;
@@ -296,21 +400,39 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
     } else if (!strcmp(request, "log-replay")) {
         replay(&bmc_log);
     } else if (!strcmp(request, "hold")) {
+        rescue_mode = false;
+        normal_boot_started_ms = 0;
         err = spl_nand_hold();
         if (err == ESP_OK) held = true;
     } else if (!strcmp(request, "boot") || !strcmp(request, "fel") || !strcmp(request, "reset")) {
         bool fel = !strcmp(request, "fel") || (!strcmp(request, "reset") && fel_default);
         if (strcmp(request, "reset")) err = persist_mode(fel);
         if (err == ESP_OK) {
+            rescue_mode = false;
             held = true;
             app_ota_normal_boot();
             err = bmc_runtime_power_on();
             if (err == ESP_OK)
-                err = fel ? spl_nand_enter_fel() : spl_nand_boot_slot(CONFIG_BMC_SPL_SLOT);
+                err = fel ? spl_nand_enter_fel() : spl_nand_boot(false);
             spi_error = err;
-            if (err == ESP_OK) held = false;
+            if (err == ESP_OK) {
+                held = false;
+                normal_boot_started_ms = fel ? 0 : esp_timer_get_time() / 1000;
+            }
         }
-    } else if (!strcmp(request, "c3-download") || !strcmp(request, "rescue-download")) {
+    }
+#ifdef EPASS_DISPLAY_RESCUE
+    else if (!strcmp(request, "rescue-bridge")) {
+        if (app_ota_pending() || bridge_at || download_at) return ESP_ERR_INVALID_STATE;
+        err = bmc_runtime_power_on();
+        if (err != ESP_OK) return err;
+        boot_decided = true;
+        bridge_at = esp_timer_get_time() + 1000000;
+        snprintf(response, capacity, "rescue bridge scheduled");
+        return ESP_OK;
+    }
+#endif
+    else if (!strcmp(request, "c3-download") || !strcmp(request, "rescue-download")) {
         bool rescue = !strcmp(request, "rescue-download");
         if ((REG_READ(EFUSE_RD_REPEAT_DATA0_REG) & EFUSE_DIS_FORCE_DOWNLOAD) ||
             (REG_READ(EFUSE_RD_REPEAT_DATA3_REG) & EFUSE_DIS_DOWNLOAD_MODE)) {
@@ -337,13 +459,93 @@ static esp_err_t run_command(const char *request, char *response, size_t capacit
     return err;
 }
 
-esp_err_t bmc_debug_command(const char *request, char *response, size_t capacity)
+static esp_err_t material_capacity(char *response, size_t capacity)
+{
+    /* EFS1 fields are little endian on both the ESP32-C3 and D1s. */
+    uint32_t request[9] = {0x31534645u, (14u << 16) | 1u, esp_random() | 1u, 0, 0, 0, 0, 1, '/'};
+    uint8_t *reply;
+    size_t length;
+    esp_err_t err = bmc_files_acquire((const uint8_t *)request, 33, &reply, &length);
+    if (err != ESP_OK) {
+        snprintf(response, capacity, "APP file service unavailable: %s", esp_err_to_name(err));
+        return err;
+    }
+    uint32_t header[8];
+    if (length < sizeof(header)) goto invalid;
+    memcpy(header, reply, sizeof(header));
+    if (memcmp(request, header, 3 * sizeof(uint32_t)) || header[4] || header[5] || header[7]) goto invalid;
+    if (header[3]) {
+        snprintf(response, capacity, "APP storage query errno=%lu", (unsigned long)header[3]);
+        err = ESP_FAIL;
+    } else {
+        size_t n = length - sizeof(header);
+        if (header[6] != n || !n || n >= capacity || memchr(reply + sizeof(header), 0, n)) goto invalid;
+        memcpy(response, reply + sizeof(header), n);
+        response[n] = 0;
+    }
+    bmc_files_release();
+    return err;
+invalid:
+    bmc_files_release();
+    snprintf(response, capacity, "invalid APP storage reply");
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
+static esp_err_t local_command(const char *request, char *response, size_t capacity)
+{
+    if (!strncmp(request, "ble-hid ", 8))
+        return ble_display_input(request, bmc_link_display_owner(), response, capacity);
+    return run_command(0, request, response, capacity);
+}
+
+static esp_err_t control_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
 {
     if (!control_lock || !request || !response || !capacity) return ESP_ERR_INVALID_STATE;
+    /* The runtime must continue polling SPI under control_lock while BLE waits for Linux. */
+    if (!strcmp(request, "material-capacity")) return material_capacity(response, capacity);
+    if (ble_owner && !strncmp(request, "display-hid ", 12))
+        return ble_display_input(request, ble_owner, response, capacity);
+    bool display = !strcmp(request, "display-start");
+    if (display || !strcmp(request, "display-status")) {
+        if (!ble_owner || ble_owner != ble_debug_connection_id()) return ESP_ERR_INVALID_STATE;
+        bool ready = bmc_files_stream_session() != 0;
+        if (ready || !display) {
+            snprintf(response, capacity, "%s", ready ? "ready" : "idle");
+            return ESP_OK;
+        }
+    }
+    if (display || !strcmp(request, "app-poweroff")) {
+        const char *path = display ? "/" : "/poweroff";
+        uint32_t query[11] = {0x31534645u, ((display ? 18u : 16u) << 16) | 1u,
+                              esp_random() | 1u, 0, 0, 0, 0, strlen(path)};
+        memcpy(query + 8, path, query[7]);
+        uint8_t *reply;
+        size_t length;
+        esp_err_t err = app_ota_pending() ? ESP_ERR_INVALID_STATE :
+            bmc_files_acquire((const uint8_t *)query, 32 + query[7], &reply, &length);
+        if (err == ESP_OK) {
+            uint32_t header[8];
+            if (length != sizeof(header)) err = ESP_ERR_INVALID_RESPONSE;
+            else {
+                memcpy(header, reply, sizeof(header));
+                if (memcmp(query, header, 12) || header[3] || header[4] || header[5] || header[6] || header[7])
+                    err = ESP_ERR_INVALID_RESPONSE;
+            }
+            bmc_files_release();
+        }
+        snprintf(response, capacity, "%s: %s", request, esp_err_to_name(err));
+        return err;
+    }
     xSemaphoreTake(control_lock, portMAX_DELAY);
-    esp_err_t err = run_command(request, response, capacity);
+    esp_err_t err = ble_owner && ble_owner != ble_debug_connection_id() ? ESP_ERR_INVALID_STATE :
+                    run_command(ble_owner, request, response, capacity);
     xSemaphoreGive(control_lock);
     return err;
+}
+
+esp_err_t bmc_debug_command(const char *request, char *response, size_t capacity)
+{
+    return control_command(0, request, response, capacity);
 }
 
 esp_err_t bmc_debug_self_ota_begin(void)
@@ -372,7 +574,7 @@ esp_err_t bmc_debug_link_command(const char *request, char *response, size_t cap
     if (!control_lock || !request || !response || !capacity) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (bmc_link_session_valid(link_epoch)) err = run_command(request, response, capacity);
+    if (bmc_link_session_valid(link_epoch)) err = run_command(0, request, response, capacity);
     else snprintf(response, capacity, "Wi-Fi session expired");
     xSemaphoreGive(control_lock);
     return err;
@@ -383,49 +585,117 @@ bool bmc_debug_prepare_sleep(void)
     if (!control_lock) return false;
     if (xSemaphoreTake(control_lock, 0) != pdTRUE) return false;
     if (!sleep_preparing && boot_decided && !self_ota_active &&
-        !app_ota_pending() && !download_at && bmc_runtime_can_sleep())
+        !app_ota_pending() && !download_at && !rescue_mode && bmc_runtime_can_sleep()) {
+        ble_sec_flush_nvs();
         sleep_preparing = true;
+    }
     bool ready = sleep_preparing;
     xSemaphoreGive(control_lock);
     return ready;
 }
 
+bool bmc_debug_in_rescue(void)
+{
+    return rescue_mode;
+}
+
+void bmc_debug_exit_rescue(void)
+{
+    rescue_mode = false;
+    normal_boot_started_ms = 0;
+    ble_sec_set_runtime_flags(false, bmc_runtime_app_ready());
+}
+
+void bmc_debug_note_rescue_key(void)
+{
+    ble_debug_note_rescue_key();
+}
+
+bool bmc_debug_rescue_idle_eligible(void)
+{
+    return !ble_debug_connected() && !bmc_link_active() && !app_ota_pending() && !self_ota_active;
+}
+
 #ifdef EPASS_DISPLAY_RESCUE
+esp_err_t bmc_debug_enter_rescue(const char *reason)
+{
+    /* Recovery must boot the repaired system after maintenance completes. */
+    if (fel_default)
+        (void)persist_mode(false);
+
+    esp_err_t err = bmc_runtime_power_on();
+    if (err != ESP_OK) return err;
+    err = spl_nand_hold();
+    if (err != ESP_OK) return err;
+
+    vTaskDelay(1);
+
+    char id[13], def_name[11];
+    ble_sec_device_id(id);
+    ble_sec_default_name(def_name);
+    bool display_ready = false;
+    if (gpio_get_level(BMC_PIN_TO_APP_IRQ) &&
+        spl_nand_boot_recovery_info(reason, bmc_recovery_d1s_attempts(),
+                                    id, def_name, ble_sec_has_alias()) == ESP_OK) {
+        int64_t deadline = esp_timer_get_time() + 2500000;
+        bool low = false;
+        while (esp_timer_get_time() < deadline) {
+            bool asserted = !gpio_get_level(BMC_PIN_TO_APP_IRQ);
+            if (asserted && low) {
+                display_ready = true;
+                break;
+            }
+            low = asserted;
+            vTaskDelay(1);
+        }
+    }
+    if (display_ready) {
+        err = spl_nand_arm_fel_passive();
+        ESP_LOGI(TAG, "unified gear rescue active (reason=%s)", reason ? reason : "manual");
+    } else {
+        ESP_LOGW(TAG, "gear display handshake timed out; falling back to native FEL in BLE rescue");
+        err = spl_nand_enter_fel();
+    }
+    spi_error = err;
+    if (err == ESP_OK) {
+        held = false;
+        boot_decided = true;
+        normal_boot_started_ms = 0;
+        rescue_mode = true;
+        ble_sec_set_runtime_flags(true, false);
+    }
+    return err;
+}
+
 esp_err_t bmc_debug_key_rescue(void)
 {
-    if ((REG_READ(EFUSE_RD_REPEAT_DATA0_REG) & EFUSE_DIS_FORCE_DOWNLOAD) ||
-        (REG_READ(EFUSE_RD_REPEAT_DATA3_REG) & EFUSE_DIS_DOWNLOAD_MODE))
-        return ESP_ERR_NOT_SUPPORTED;
-
-    /* Recovery must boot the repaired system after the host resets C3. */
-    if (fel_default)
-        ESP_RETURN_ON_ERROR(persist_mode(false), TAG, "restore SPL boot for USB rescue");
-
-    ESP_RETURN_ON_ERROR(spl_nand_hold(), TAG, "hold before display rescue");
-    const gpio_config_t ready_input = {
-        .pin_bit_mask = 1ULL << BMC_PIN_TO_APP_IRQ,
-        .mode = GPIO_MODE_INPUT,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&ready_input), TAG, "configure rescue ready input");
-    vTaskDelay(1);
-    if (!gpio_get_level(BMC_PIN_TO_APP_IRQ))
-        return ESP_ERR_INVALID_STATE;
-
-    ESP_RETURN_ON_ERROR(spl_nand_boot_recovery(), TAG, "boot display rescue SPL");
-    int64_t deadline = esp_timer_get_time() + 2500000;
-    bool low = false;
-    while (esp_timer_get_time() < deadline) {
-        bool asserted = !gpio_get_level(BMC_PIN_TO_APP_IRQ);
-        if (asserted && low) {
-            REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-            esp_rom_software_reset_system();
-        }
-        low = asserted;
-        vTaskDelay(1);
-    }
-    return ESP_ERR_TIMEOUT;
+    return bmc_debug_enter_rescue("power_key");
 }
 #endif
+
+#include "bmc_usb_finish.h"
+
+static void check_stalled_bmc_upload(void)
+{
+    static uint32_t session, seq;
+    static int64_t since;
+    app_ota_status_t s;
+    app_ota_get_status(&s);
+    if (!app_ota_pending() || s.stage != APP_OTA_STAGE_BMC || s.state == 4 || bmc_ota_committed()) {
+        since = 0;
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (!since || session != s.session || seq != s.acknowledged_seq) {
+        session = s.session;
+        seq = s.acknowledged_seq;
+        since = now;
+    } else if (now - since > 120000000) {
+        /* Keep NVS pending: a lost upload must boot the independent rescue bridge. */
+        ESP_LOGW(TAG, "BMC upload idle for 120s; restarting into rescue");
+        esp_restart();
+    }
+}
 
 static void debug_task(void *arg)
 {
@@ -434,23 +704,95 @@ static void debug_task(void *arg)
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     ESP_ERROR_CHECK(esp_task_wdt_add_user("bmc_control", &control_watchdog));
     uint8_t bytes[256];
+    unsigned finish_match = 0, next_match = 0;
+    bool finish_requested = false, next_requested = false;
     for (;;) {
         ESP_ERROR_CHECK(esp_task_wdt_reset());
-        int n = uart_read_bytes(UART_NUM_0, bytes, sizeof(bytes), pdMS_TO_TICKS(10));
-        if (n > 0) append(&uart_log, bytes, n);
+        TickType_t wait = bmc_tcp_poll_fast() ? 1 : pdMS_TO_TICKS(10);
+        int n = uart_read_bytes(UART_NUM_0, bytes, sizeof(bytes), wait);
+        if (n > 0) {
+            append(&uart_log, bytes, n);
+            if (spl_nand_is_fel()) {
+                finish_requested |= bmc_usb_finish_rx(&finish_match, bytes, n);
+                next_requested |= bmc_usb_next_rx(&next_match, bytes, n);
+            } else {
+                finish_match = next_match = 0;
+            }
+        }
         if (xSemaphoreTake(control_lock, 0) == pdTRUE) {
+            if (next_requested) {
+                next_requested = false;
+                /* Keep the live D1s bridge running until the host verifies the ESP image. */
+                if (fel_default && spl_nand_is_fel() && !sleep_preparing &&
+                    !self_ota_active && !app_ota_pending()) {
+                    esp_err_t err = persist_mode(false);
+                    ESP_LOGI(TAG, "USB next boot: %s", esp_err_to_name(err));
+                }
+            }
+            if (finish_requested) {
+                finish_requested = false;
+                if (spl_nand_is_fel() && !sleep_preparing && !self_ota_active && !app_ota_pending()) {
+                    char response[64];
+                    esp_err_t err = run_command(0, "boot", response, sizeof(response));
+                    ESP_LOGI(TAG, "USB maintenance complete: %s", esp_err_to_name(err));
+                }
+            }
+#ifdef EPASS_DISPLAY_RESCUE
+            if (bridge_at && esp_timer_get_time() >= bridge_at) {
+                bridge_at = 0;
+                if (!app_ota_pending()) {
+                    esp_err_t result = bmc_debug_enter_rescue("command");
+                    ESP_LOGI(TAG, "USB/BLE rescue bridge: %s", esp_err_to_name(result));
+                }
+            }
+#endif
+            check_stalled_bmc_upload();
             if (!sleep_preparing) bmc_runtime_poll();
             if (!sleep_preparing) {
+                bool app_ready = bmc_runtime_app_ready();
+                if (app_ready) normal_boot_started_ms = 0;
+#ifdef EPASS_DISPLAY_RESCUE
+                else if (normal_boot_started_ms && !rescue_mode && !held && !spl_nand_is_fel() &&
+                         !app_ota_pending() && !self_ota_active &&
+                         esp_timer_get_time() / 1000 - normal_boot_started_ms >= 30000) {
+                    bmc_recovery_note_d1s_failure();
+                    if (bmc_recovery_d1s_attempts() >= 3u) {
+                        ESP_LOGW(TAG, "D1s failed APP READY %u times; entering unified gear rescue",
+                                 bmc_recovery_d1s_attempts());
+                        (void)bmc_debug_enter_rescue("boot_failed");
+                    } else {
+                        ESP_LOGW(TAG, "D1s APP READY timeout (%u/3); retrying boot",
+                                 bmc_recovery_d1s_attempts());
+                        normal_boot_started_ms = esp_timer_get_time() / 1000;
+                        (void)spl_nand_boot(false);
+                    }
+                }
+#endif
+                ble_sec_set_runtime_flags(rescue_mode, app_ready);
+                ble_debug_poll_security();
+                ble_debug_poll_advertising(bmc_link_ap_active());
+                ble_debug_poll_pass(app_ready,
+                                    rescue_mode || self_ota_active || app_ota_pending() ||
+                                    bmc_link_active() || bmc_files_stream_session() != 0);
+                bmc_link_poll_owner(ble_debug_connection_id());
                 if (ble_debug_uart_subscribed()) send_history(&uart_log, ble_debug_publish_uart);
                 if (ble_debug_log_subscribed()) send_history(&bmc_log, ble_debug_publish_log);
+                if (release_uart_history && uart_log.data != uart_history &&
+                    (!ble_debug_uart_subscribed() ||
+                     uart_log.head - uart_log.cursor <= sizeof(uart_history)))
+                    resize_uart_history(uart_history, sizeof(uart_history));
             }
             ESP_ERROR_CHECK(esp_task_wdt_reset_user(control_watchdog));
             xSemaphoreGive(control_lock);
         }
         portENTER_CRITICAL(&lock);
+        int64_t disc_at = disconnect_at_us;
+        if (disc_at && esp_timer_get_time() >= disc_at) disconnect_at_us = 0;
+        else disc_at = 0;
         int64_t deadline = download_at;
         bool reset_d1 = reset_d1_on_download;
         portEXIT_CRITICAL(&lock);
+        if (disc_at) ble_debug_disconnect_current();
         if (deadline && esp_timer_get_time() >= deadline) {
             if (reset_d1) {
                 spl_nand_hold();
@@ -476,11 +818,13 @@ esp_err_t bmc_debug_init(bool key_boot)
     control_lock = xSemaphoreCreateMutex();
     if (!control_lock) return ESP_ERR_NO_MEM;
     /* Runtime polling already holds control_lock. */
-    bmc_runtime_set_control(run_command);
+    bmc_runtime_set_control(local_command);
     esp_log_level_set("NimBLE", ESP_LOG_WARN);
     esp_log_set_vprintf(log_output);
     ESP_LOGI(TAG, "reset reason=%d; hardware UART reserved for APP", esp_reset_reason());
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS");
+    bmc_time_init();
+    bmc_pass_init(false);
     nvs_handle_t nvs;
     if (nvs_open("bmc_debug", NVS_READONLY, &nvs) == ESP_OK) {
         uint8_t mode = 0;
@@ -497,6 +841,7 @@ esp_err_t bmc_debug_init(bool key_boot)
     };
     ESP_RETURN_ON_ERROR(uart_driver_install(UART_NUM_0, 4096, 0, 0, NULL, 0), TAG, "UART driver");
     ESP_RETURN_ON_ERROR(uart_param_config(UART_NUM_0, &uart), TAG, "UART config");
+    uart_default_divider = REG_READ(UART_CLKDIV_REG(0));
     ESP_RETURN_ON_ERROR(uart_set_pin(UART_NUM_0, BMC_PIN_UART_TX, BMC_PIN_UART_RX,
                                    UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), TAG, "UART pins");
     ESP_RETURN_ON_ERROR(app_ota_init(), TAG, "OTA init");
@@ -505,18 +850,19 @@ esp_err_t bmc_debug_init(bool key_boot)
     spi_error = spl_nand_prepare();
     log_heap("after SPL");
     ESP_LOGI(TAG, "D1s SPI prepare: %s", esp_err_to_name(spi_error));
-    const ble_debug_callbacks_t callbacks = {.uart_write = uart_input, .command = bmc_debug_command};
+    const ble_debug_callbacks_t callbacks = {.uart_write = uart_input, .command = control_command};
     log_heap("before BLE");
     esp_err_t ble_error = ble_debug_init(&callbacks);
     log_heap("after BLE");
     ESP_RETURN_ON_ERROR(ble_error, TAG, "BLE");
+    bmc_recovery_mark_bmc_alive();
     ESP_RETURN_ON_ERROR(bmc_pm_radio_ready(), TAG, "BLE power management");
     if (key_boot) {
         bmc_runtime_resume_key_boot();
         esp_err_t err = bmc_debug_boot_default(true);
         if (err != ESP_OK) ESP_LOGE(TAG, "Key boot: %s", esp_err_to_name(err));
     }
-    if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 5, NULL) != pdPASS)
+    if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 7, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "BLE debug ready; D1s UART capture armed");
     return ESP_OK;
@@ -532,16 +878,33 @@ esp_err_t bmc_debug_boot_default(bool key_boot)
     }
     boot_decided = true;
     if (app_ota_pending()) {
+#ifdef EPASS_DISPLAY_RESCUE
+        esp_err_t rerr = bmc_debug_enter_rescue("ota_pending");
+        xSemaphoreGive(control_lock);
+        return rerr;
+#else
         held = true;
         spl_nand_hold();
         xSemaphoreGive(control_lock);
         ESP_LOGW(TAG, "Incomplete OTA: D1s held; use ota-rescue");
         return ESP_OK;
+#endif
     }
+#ifdef EPASS_DISPLAY_RESCUE
+    if (bmc_recovery_d1s_attempts() >= 3u) {
+        esp_err_t rerr = bmc_debug_enter_rescue("boot_failed");
+        xSemaphoreGive(control_lock);
+        return rerr;
+    }
+#endif
     esp_err_t err = fel_default && !key_boot ? spl_nand_enter_fel() :
-        spl_nand_boot_slot(CONFIG_BMC_SPL_SLOT);
+        spl_nand_boot(false);
     spi_error = err;
-    if (err == ESP_OK) held = false;
+    if (err == ESP_OK) {
+        held = false;
+        if (!(fel_default && !key_boot))
+            normal_boot_started_ms = esp_timer_get_time() / 1000;
+    }
     xSemaphoreGive(control_lock);
     return err;
 }

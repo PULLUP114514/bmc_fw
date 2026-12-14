@@ -15,16 +15,18 @@ class LinkTests(unittest.TestCase):
     def test_actual_http_handlers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("esp_err.h", "esp_event.h", "esp_http_server.h", "esp_netif.h",
-                         "esp_random.h", "esp_rom_crc.h", "esp_wifi.h", "esp_heap_caps.h", "lwip/sockets.h", "freertos/FreeRTOS.h",
+            for name in ("esp_err.h", "esp_event.h", "esp_http_server.h", "esp_log.h", "esp_netif.h",
+                         "esp_random.h", "nvs.h", "esp_rom_crc.h", "esp_wifi.h", "esp_heap_caps.h", "lwip/sockets.h", "freertos/FreeRTOS.h",
                          "freertos/semphr.h", "freertos/task.h"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('#include "bmc_link_stub.h"\n')
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root), "-I", str(ROOT / "tests"),
-                            str(ROOT / "tests/bmc_link_host.c"), "-o", str(root / "test")], check=True)
+                            str(ROOT / "tests/bmc_link_host.c"), str(ROOT / "main/bmc_pairing.c"),
+                            "-o", str(root / "test")], check=True)
             subprocess.run([str(root / "test")], check=True)
+            subprocess.run([str(root / "test"), "small-window"], check=True)
 
     def test_idf_rom_crc_seed_matches_zlib(self):
         idf = Path(os.environ.get("IDF_PATH", str(Path.home() / ".espressif/v6.0.2/esp-idf")))

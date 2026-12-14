@@ -93,6 +93,8 @@ void app_main(void)
     spl_nand_stats_t previous = {0};
     unsigned boot_log_ticks = 0;
 #endif
+    /* Keep periodic charger and watchdog checks above bulk HTTP/SPI streaming. */
+    vTaskPrioritySet(NULL, 7);
     ESP_ERROR_CHECK(esp_task_wdt_reset());
     while (1) {
         bmc_sleep_poll();
@@ -115,7 +117,7 @@ void app_main(void)
         }
 #endif
         bat_gauge_snapshot_t s;
-        err = bat_gauge_update(&s);
+        err = bat_gauge_update(&s, bmc_runtime_backlight_pwm(), bmc_runtime_sample_load());
         if (err != ESP_OK) s = (bat_gauge_snapshot_t){0};
         bmc_runtime_battery(&s);
         if (err == ESP_OK && s.valid) {

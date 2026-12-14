@@ -1,11 +1,16 @@
 #include "bmc_sleep.h"
 #include "bmc_debug.h"
+#include "bmc_pass.h"
 #include "bmc_power.h"
 #include "bmc_recovery.h"
+#include "bmc_runtime.h"
+#include "bat_gauge.h"
 #include "ble_debug.h"
 #include "board_pins.h"
 #include "bq25601.h"
 #include "bootloader_common.h"
+#include "esp_attr.h"
+#include "esp_random.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
@@ -38,6 +43,13 @@ static const gpio_num_t quiet_pins[] = {
 static const gpio_num_t output_pins[] = {
     BMC_PIN_APP_RESET, BMC_PIN_APP_CORE_DIS, BMC_PIN_MAINSYS_DIS,
 };
+static RTC_NOINIT_ATTR uint32_t pocket_rtc_tick;
+static RTC_NOINIT_ATTR uint32_t pocket_rtc_tick_inv;
+
+static bool power_key_down(void)
+{
+    return gpio_get_level(BMC_PIN_ESP_WAKE) == 0;
+}
 
 static volatile uint32_t *retained(void)
 {
@@ -80,9 +92,7 @@ uint64_t bmc_sleep_key_elapsed_ms(void)
 void bmc_sleep_confirm_key_boot(bool app_ready)
 {
     if (!app_ready) {
-        unsigned attempts = bmc_recovery_decode(retained()[0]);
-        if (attempts < BMC_RECOVERY_FAILED_BOOTS)
-            retained()[0] = bmc_recovery_encode(attempts + 1);
+        bmc_recovery_note_d1s_failure();
     }
     bmc_sleep_mark_awake();
 }
@@ -126,7 +136,7 @@ static void release_pins(void)
         ESP_ERROR_CHECK(gpio_hold_dis(output_pins[i]));
 }
 
-static esp_err_t enter_sleep(void)
+static esp_err_t enter_sleep(bool pocket_allowed)
 {
     phase = "charger";
     esp_err_t err = bq25601_set_otg(false);
@@ -140,13 +150,20 @@ static esp_err_t enter_sleep(void)
     phase = "wake_config";
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     uint64_t mask = 1ULL << BMC_PIN_ESP_WAKE;
-    if (gpio_get_level(BMC_PIN_CHRG_IRQ)) mask |= 1ULL << BMC_PIN_CHRG_IRQ;
-    else {
+    bool chrg_high = gpio_get_level(BMC_PIN_CHRG_IRQ) != 0;
+    if (chrg_high) mask |= 1ULL << BMC_PIN_CHRG_IRQ;
+    if (pocket_allowed) {
+        err = esp_sleep_enable_timer_wakeup(bmc_pass_next_pocket_sleep_us(esp_random()));
+        if (err != ESP_OK) return err;
+    } else if (!chrg_high) {
         err = esp_sleep_enable_timer_wakeup(60000000ULL);
         if (err != ESP_OK) return err;
     }
     err = esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(mask, ESP_GPIO_WAKEUP_GPIO_LOW);
     if (err != ESP_OK) return err;
+    uint32_t tick = (uint32_t)rtc_time_get();
+    pocket_rtc_tick = tick;
+    pocket_rtc_tick_inv = ~tick;
     bmc_sleep_mark_off(false);
     phase = "sleep";
     /* A key pressed during preparation must cause immediate wake, not be lost. */
@@ -212,9 +229,41 @@ bool bmc_sleep_boot(void)
         }
         key_boot = false;
         bmc_sleep_mark_off(false);
+        bmc_pass_init(true);
+        uint32_t cur_tick = (uint32_t)rtc_time_get();
+        if (pocket_rtc_tick_inv == ~pocket_rtc_tick) {
+            uint64_t dt_ms = rtc_time_slowclk_to_us(cur_tick - pocket_rtc_tick,
+                                                    esp_clk_slowclk_cal_get()) / 1000;
+            if (dt_ms > 0 && dt_ms < 3600000ULL)
+                bmc_pass_advance_time((uint32_t)dt_ms, true);
+        }
+        pocket_rtc_tick = cur_tick;
+        pocket_rtc_tick_inv = ~cur_tick;
+
         phase = "charger_init";
         esp_err_t err = bq25601_init();
-        if (err == ESP_OK) err = enter_sleep();
+        bool pocket = false;
+        if (err == ESP_OK && bmc_pass_is_configured() && bmc_pass_get_mode() == BMC_PASS_AUTO) {
+            bat_gauge_snapshot_t snap = {0};
+            if (bat_gauge_init() == ESP_OK && bat_gauge_update(&snap, -1, BAT_LOAD_APP_OFF) == ESP_OK)
+                pocket = bmc_pass_pocket_allowed(snap.soc_pct, snap.chg.power_good, snap.valid);
+            else
+                pocket = bmc_pass_pocket_allowed(0, false, false);
+        }
+        if (err == ESP_OK && pocket && (wake_cause & (1u << ESP_SLEEP_WAKEUP_TIMER))) {
+            phase = "pocket_ble";
+            ble_debug_pocket_pulse(power_key_down);
+            uint32_t after_tick = (uint32_t)rtc_time_get();
+            uint64_t pulse_ms = rtc_time_slowclk_to_us(after_tick - pocket_rtc_tick,
+                                                       esp_clk_slowclk_cal_get()) / 1000;
+            if (pulse_ms > 0 && pulse_ms < 60000ULL)
+                bmc_pass_advance_time((uint32_t)pulse_ms, true);
+            pocket_rtc_tick = after_tick;
+            pocket_rtc_tick_inv = ~after_tick;
+            if (!gpio_get_level(BMC_PIN_ESP_WAKE)) continue;
+            pocket = bmc_pass_pocket_allowed(0, false, false) && pocket;
+        }
+        if (err == ESP_OK) err = enter_sleep(pocket);
         retry(err);
     }
     if (bmc_recovery_boot_attempts() >= BMC_RECOVERY_FAILED_BOOTS) bmc_recovery_request_rescue();
@@ -235,7 +284,11 @@ void bmc_sleep_poll(void)
     err = ble_debug_stop();
     if (err == ESP_ERR_NOT_FINISHED) { request_key_boot(); return; }
     if (err != ESP_OK) { retry(err); return; }
-    for (;;) retry(enter_sleep());
+    int soc = 0;
+    bool vbus = false, bat_ok = false;
+    bmc_runtime_pocket_battery(&soc, &vbus, &bat_ok);
+    bool pocket = bmc_pass_pocket_allowed(soc, vbus, bat_ok);
+    for (;;) retry(enter_sleep(pocket));
 #endif
 }
 
