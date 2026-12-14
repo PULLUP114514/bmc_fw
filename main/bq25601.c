@@ -28,10 +28,14 @@ static i2c_master_dev_handle_t s_dev;
 static SemaphoreHandle_t s_lock;
 static bool s_otg;
 
-static const struct {
+#define INPUT_500MA  0x04
+#define INPUT_1000MA 0x09
+
+enum { INPUT_LIMIT };
+static struct {
     uint8_t reg, mask, value;
 } s_profile[] = {
-    {0x00, 0x1f, 0x04},
+    [INPUT_LIMIT] = {0x00, 0x1f, INPUT_500MA},
     {0x02, 0xbf, 0x08},
     {0x03, 0xff, 0x10},
     {0x04, 0xf8, 0x58},
@@ -95,6 +99,7 @@ static esp_err_t config_read_locked(bq25601_config_t *out)
 static esp_err_t fail_closed(esp_err_t cause)
 {
     s_otg = false;
+    s_profile[INPUT_LIMIT].value = INPUT_500MA;
     esp_err_t err = reg_update(BQ25601_REG_POC, BQ25601_MODE_MASK, 0);
     uint8_t poc = BQ25601_MODE_MASK;
     if (err == ESP_OK) err = reg_read(BQ25601_REG_POC, &poc);
@@ -130,7 +135,7 @@ static esp_err_t configure_locked(void)
     if (err == ESP_OK) err = config_read_locked(&config);
     if (err == ESP_OK && !config.verified) err = ESP_ERR_INVALID_STATE;
     if (err != ESP_OK) return fail_closed(err);
-    ESP_LOGI(TAG, "verified: input=500mA charge=480mA voltage=4208mV pre=120mA term=60mA");
+    ESP_LOGI(TAG, "verified: input=%umA charge=480mA voltage=4208mV pre=120mA term=60mA", config.input_ma);
     return ESP_OK;
 }
 
@@ -178,6 +183,17 @@ esp_err_t bq25601_poll(void)
     if (!s_dev) {
         err = init_locked();
     } else {
+        if (s_profile[INPUT_LIMIT].value == INPUT_1000MA) {
+            uint8_t status;
+            err = reg_read(BQ25601_REG_SS, &status);
+            if (err != ESP_OK) {
+                err = fail_closed(err);
+                xSemaphoreGive(s_lock);
+                return err;
+            }
+            if (!(status & (1u << 2)) || ((status >> 3) & 3) == BQ25601_CHG_DONE)
+                s_profile[INPUT_LIMIT].value = INPUT_500MA;
+        }
         bq25601_config_t config;
         err = config_read_locked(&config);
         if (err != ESP_OK) err = fail_closed(err);
@@ -188,6 +204,26 @@ esp_err_t bq25601_poll(void)
             if (err != ESP_OK) err = fail_closed(err);
             else if (vbus_state(status) != BQ25601_VBUS_USB_OTG) err = configure_locked();
         }
+    }
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t bq25601_set_input_ma(unsigned ma)
+{
+    if (ma != 500 && ma != 1000) return ESP_ERR_INVALID_ARG;
+    if (!s_lock || !s_dev) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint8_t status;
+    esp_err_t err = reg_read(BQ25601_REG_SS, &status);
+    if (err != ESP_OK) {
+        err = fail_closed(err);
+    } else if (s_otg || (ma == 1000 && (!(status & (1u << 2)) ||
+               ((status >> 3) & 3) == BQ25601_CHG_DONE))) {
+        err = ESP_ERR_INVALID_STATE;
+    } else {
+        s_profile[INPUT_LIMIT].value = ma == 1000 ? INPUT_1000MA : INPUT_500MA;
+        err = configure_locked();
     }
     xSemaphoreGive(s_lock);
     return err;
@@ -210,7 +246,8 @@ static esp_err_t status_read_locked(bq25601_status_t *out)
         return ESP_ERR_INVALID_STATE;
     }
 
-    uint8_t ss = 0, fault = 0, part = 0;
+    uint8_t ss = 0, fault = 0, part = 0, input = 0;
+    ESP_RETURN_ON_ERROR(reg_read(0x00, &input), TAG, "input limit");
     ESP_RETURN_ON_ERROR(reg_read(BQ25601_REG_SS, &ss), TAG, "ss");
     ESP_RETURN_ON_ERROR(reg_read(BQ25601_REG_FAULT, &fault), TAG, "fault");
     out->fault_latched = fault;
@@ -218,6 +255,7 @@ static esp_err_t status_read_locked(bq25601_status_t *out)
     ESP_RETURN_ON_ERROR(reg_read(BQ25601_REG_PART, &part), TAG, "part");
 
     out->vbus = vbus_state(ss);
+    out->input_limit_ma = 100 + (input & 0x1f) * 100;
     out->chg = (bq25601_chg_t)((ss >> 3) & 0x3);
     out->power_good = (ss & (1u << 2)) != 0;
     out->therm_regulation = (ss & (1u << 1)) != 0;

@@ -6,7 +6,7 @@
 
 static uint8_t regs[12] = {0x17, 0x1a, 0xa2, 0x22, 0xb3, 0x97, 0x66, 0x4c, 0, 0, 0, 0x10};
 static const uint8_t masks[] = {0x1f, 0x30, 0x3f, 0xff, 0xf8, 0xbc};
-static const uint8_t values[] = {0x04, 0x10, 0x08, 0x10, 0x58, 0x8c};
+static uint8_t values[] = {0x04, 0x10, 0x08, 0x10, 0x58, 0x8c};
 static int operations, writes, adds, fail_at, drop_reg = -1;
 static bool bus_down, boost_starts;
 
@@ -116,6 +116,25 @@ int main(int argc, char **argv)
         regs[11] = 0;
         assert(bq25601_init() != ESP_OK);
         assert(!(regs[1] & 0x10));
+    } else if (!strcmp(argv[1], "input-limit")) {
+        assert(bq25601_init() == ESP_OK);
+        assert(bq25601_set_input_ma(1000) == ESP_ERR_INVALID_STATE);
+        regs[8] = 0x14;
+        assert(bq25601_set_input_ma(1500) == ESP_ERR_INVALID_ARG);
+        for (int stop = 0; stop < 3; ++stop) {
+            regs[8] = 0x14;
+            values[0] = 9;
+            assert(bq25601_set_input_ma(1000) == ESP_OK);
+            bq25601_config_t cfg;
+            assert(bq25601_read_config(&cfg) == ESP_OK && cfg.verified);
+            assert(cfg.input_ma == 1000 && cfg.charge_ma == 480 && cfg.voltage_mv == 4208);
+            assert(bq25601_poll() == ESP_OK && (regs[0] & 31) == 9);
+            values[0] = 4;
+            if (stop == 0) assert(bq25601_set_input_ma(500) == ESP_OK);
+            else regs[8] = stop == 1 ? 0 : 0x1c;
+            assert(bq25601_poll() == ESP_OK);
+            assert_config();
+        }
     } else if (!strcmp(argv[1], "otg")) {
         assert(bq25601_init() == ESP_OK);
         regs[10] = 0x80;

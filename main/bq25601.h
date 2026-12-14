@@ -24,6 +24,7 @@ typedef enum {
 typedef struct {
     bq25601_vbus_t vbus;
     bq25601_chg_t chg;
+    uint16_t input_limit_ma;
     bool power_good;
     bool therm_regulation;
     bool vsys_min_hit;
@@ -45,6 +46,7 @@ typedef struct {
 esp_err_t bq25601_init(void);
 esp_err_t bq25601_poll(void);
 esp_err_t bq25601_set_otg(bool enable);
+esp_err_t bq25601_set_input_ma(unsigned ma);
 esp_err_t bq25601_read_config(bq25601_config_t *out);
 esp_err_t bq25601_read_status(bq25601_status_t *out);
 const char *bq25601_chg_str(bq25601_chg_t chg);

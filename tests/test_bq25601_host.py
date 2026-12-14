@@ -28,7 +28,7 @@ class ChargerHostTests(unittest.TestCase):
             result = subprocess.run([str(binary), "normal"], check=True,
                                     capture_output=True, text=True)
             operations = int(result.stdout.strip().split("=")[-1])
-            for scenario in ("mismatch", "bus-down", "wrong-part", "otg"):
+            for scenario in ("mismatch", "bus-down", "wrong-part", "otg", "input-limit"):
                 with self.subTest(scenario=scenario):
                     subprocess.run([str(binary), scenario], check=True)
             for operation in range(1, operations + 1):
