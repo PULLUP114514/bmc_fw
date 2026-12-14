@@ -8,36 +8,121 @@ ROOT = Path(__file__).resolve().parents[1]
 MOCK = r'''
 (() => {
  const encoder = new TextEncoder();
+ const decoder = new TextDecoder();
  const api = { commands: [], completed: [], writes: [], active: 0, maxActive: 0, connects: 0, oldChars: [], replies: {}, traceLength: 10, disconnectOn: null };
  const defaults = {
   status: 'OK mode=spl held=0 spi=ESP_OK page=45 cache=45 cache_miss=7 unexpected=0 queue=ESP_OK uart=24680 lost=0 log=1024 ble_drop=0 heap_free=65536 heap_largest=32768 reset_reason=1',
   'power-status': 'OK state=1 armed=1 mainsys=1 epoch=3 boot_attempts=2 key_gpio=9 key_level=1 key_stable=0 key_released=1 key_edges=4 bat_valid=1 bat_mv=4012 bat_filt_mv=4000 bat_soc=62 bat_age_ms=1250 sleep=awake sleep_error=0 wake=0 wake_pins=0x0 sleep_block=lifecycle_or_key',
   'charger-status': 'OK verified=1 enabled=1 input_ma=500 charge_ma=480 voltage_mv=4208 pre_ma=120 term_ma=60 vbus=dcp chg=fast pg=1 thermal=0 fault=0x00 latched=0x10',
   'pm-status': 'OK mode=modem min_mhz=160 max_mhz=160 cpu_mhz=160 apb_mhz=80 boot_lock=0 boot_error=ESP_OK bt_sleep=1 light_sleep=0 result=ESP_OK',
-  'ble-adv-status': 'OK mode=slow connected=1 advertising=0 active_min_us=0 active_max_us=0 next_min_us=250000 next_max_us=500000 pending=0 apply=next_advertise',
+  'ble-adv-status': 'OK mode=slow policy=auto connected=1 advertising=0 active_min_us=0 active_max_us=0 next_min_us=250000 next_max_us=500000 pending=0 apply=next_advertise',
   'ota-status': 'OK pending=0 requested=0 stage=0 state=0 session=0 ack=0 consumed=0 durable=0 error=0',
   'wifi-status': 'OK {"mode":"sta","state":"connected","ssid":"Lab WiFi","ip":"192.168.1.42","error":0,"token":"private-token-123","password":"private-password-456"}'
  };
- const value = text => new DataView(encoder.encode(text).buffer);
+ const cat = (...a) => { const o = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+ const le32 = n => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, true); return b; };
+ const hexOf = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+ const hmac256 = async (k, m) => new Uint8Array(await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', k, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), m));
+ const hkdf256 = async (salt, ikm, info, len) => {
+  const prk = await hmac256(salt, ikm);
+  const out = []; let prev = new Uint8Array(0), tot = 0, c = 1;
+  while (tot < len) { prev = await hmac256(prk, cat(prev, info, new Uint8Array([c++]))); out.push(prev); tot += prev.length; }
+  return cat(...out).subarray(0, len);
+ };
+ const devId = '020000001234', devMac = Uint8Array.from([2, 0, 0, 0, 0x12, 0x34]);
+ const bonds = new Map();
+ let sess = null, hs = null;
+ const mkSession = async (kC2s, kS2c, salt) => ({
+  c2sKey: await crypto.subtle.importKey('raw', kC2s, 'AES-GCM', false, ['decrypt']),
+  s2cKey: await crypto.subtle.importKey('raw', kS2c, 'AES-GCM', false, ['encrypt']),
+  salt: salt.slice(), c2sSeq: { 2: 0, 4: 0 }, s2cSeq: { 3: 0, 4: 0, 5: 0 },
+ });
+ const sealS2c = async (s, id, pt) => {
+  const q = ++s.s2cSeq[id], ql = le32(q), iv = cat(new Uint8Array([1, id, 0, 0]), s.salt, ql), aad = cat(new Uint8Array([1, id]), ql);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, s.s2cKey, pt));
+  return cat(ql, ct);
+ };
+ const openC2s = async (s, id, raw) => {
+  const p = new Uint8Array(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength);
+  const q = new DataView(p.buffer, p.byteOffset, 4).getUint32(0, true);
+  if (q !== ++s.c2sSeq[id]) throw Error('bad c2s seq');
+  const ql = le32(q), iv = cat(new Uint8Array([0, id, 0, 0]), s.salt, ql), aad = cat(new Uint8Array([0, id]), ql);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, s.c2sKey, p.subarray(4)));
+ };
+ const toView = u8 => { const padded = new Uint8Array(u8.length + 4); padded.set(u8, 2); return new DataView(padded.buffer, 2, u8.length); };
  async function operation(fn) {
   api.active++; api.maxActive = Math.max(api.maxActive, api.active);
-  try { await new Promise(r => setTimeout(r, 5)); return fn(); } finally { api.active--; }
+  try { await new Promise(r => setTimeout(r, 5)); return await fn(); } finally { api.active--; }
  }
  class Characteristic extends EventTarget {
-  constructor(id) { super(); this.id = id; this.value = value(''); this.response = 'OK ready'; this.reads = 0; }
+  constructor(id) { super(); this.id = id; this.value = toView(new Uint8Array(0)); this.response = 'OK ready'; this.reads = 0; this.authReply = null; this.mySess = null; }
   async startNotifications() { return operation(() => this); }
-  async readValue() { return operation(() => {
+  async readValue() { return operation(async () => {
    if (!device.gatt.connected) throw new DOMException('Disconnected', 'NetworkError');
-   if (this.reads++ === 0) return value('BUSY command');
-   api.completed.push(this.command); return value(this.response);
+   if (this.id === 10) {
+    const out = this.authReply || encoder.encode(JSON.stringify({ v: 1, id: devId, model: 'ePass NEXT', name: '', pairable: true, rescue: true, app_ready: true }));
+    return toView(out);
+   }
+   if (this.reads++ === 0) return toView(await sealS2c(sess, 4, encoder.encode('BUSY command')));
+   api.completed.push(this.command);
+   return toView(await sealS2c(sess, 4, encoder.encode(this.response)));
   }); }
-  async writeValueWithResponse(bytes) { return operation(() => {
+  async writeValueWithResponse(bytes) { return operation(async () => {
    if (!device.gatt.connected) throw new DOMException('Disconnected', 'NetworkError');
-   const data = Array.from(new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength));
-   if (this.id === 2) { api.writes.push(data); return; }
-   const cmd = new TextDecoder().decode(Uint8Array.from(data)); api.commands.push(cmd); this.reads = 0;
+   const data = new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength);
+   if (this.id === 10) {
+    const op = data[0];
+    const emitA = b => { this.authReply = b; this.value = toView(b); this.dispatchEvent(new Event('characteristicvaluechanged')); };
+    if (op === 0x20) {
+     const mode = data[2], pkC = data.subarray(3, 68), kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+     const pkS = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)), ns = crypto.getRandomValues(new Uint8Array(16));
+     const cmt = new Uint8Array(await crypto.subtle.digest('SHA-256', cat(encoder.encode('epass-ble-commit-v1'), pkS, pkC, ns)));
+     hs = { mode, pkC, kp, pkS, ns }; emitA(cat(new Uint8Array([0x21, mode]), pkS, cmt));
+    } else if (op === 0x22) {
+     hs.nc = data.subarray(1, 17); emitA(cat(new Uint8Array([0x23]), hs.ns));
+    } else if (op === 0x24) {
+     const peer = await crypto.subtle.importKey('raw', hs.pkC, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+     const z = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, hs.kp.privateKey, 256));
+     const okm = await hkdf256(cat(hs.nc, hs.ns), z, cat(encoder.encode('epass-ble-pair-v1'), new Uint8Array([hs.mode]), devMac, hs.pkC, hs.pkS), 100);
+     const ltk = okm.subarray(0, 32), kC2s = okm.subarray(32, 48), kS2c = okm.subarray(48, 64), kConf = okm.subarray(64, 96), salt = okm.subarray(96, 100);
+     const bid = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+     bonds.set(hexOf(bid), ltk.slice());
+     sess = await mkSession(kC2s, kS2c, salt);
+     this.mySess = sess;
+     const tagS = (await hmac256(kConf, cat(encoder.encode('PAIR-S2C'), bid, hs.nc, hs.ns))).subarray(0, 16);
+     emitA(cat(new Uint8Array([0x25, 0]), bid, tagS));
+    } else if (op === 0x10) {
+     const bid = data.subarray(2, 10), nc = data.subarray(10, 26), pkC = data.subarray(26, 91), ltk = bonds.get(hexOf(bid));
+     if (!ltk) { emitA(new Uint8Array([0x7f, 4])); return; }
+     const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+     const pkS = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)), ns = crypto.getRandomValues(new Uint8Array(16)), salt = crypto.getRandomValues(new Uint8Array(4));
+     const peer = await crypto.subtle.importKey('raw', pkC, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+     const z = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, kp.privateKey, 256));
+     const okm = await hkdf256(cat(nc, ns), cat(z, ltk), cat(encoder.encode('epass-ble-resume-v1'), devMac, bid, pkC, pkS, salt), 64);
+     hs = { nc, ns, kC2s: okm.subarray(0, 16), kS2c: okm.subarray(16, 32), kConf: okm.subarray(32, 64), salt };
+     const tagS = (await hmac256(hs.kConf, cat(encoder.encode('S2C'), nc, ns))).subarray(0, 16);
+     emitA(cat(new Uint8Array([0x11, 0]), salt, ns, pkS, tagS));
+    } else if (op === 0x12) {
+     sess = await mkSession(hs.kC2s, hs.kS2c, hs.salt);
+     this.mySess = sess;
+     emitA(new Uint8Array([0x13, 0]));
+    }
+    return;
+   }
+   const plain = await openC2s(sess, this.id, data);
+   if (this.id === 2) { api.writes.push(Array.from(plain)); return; }
+   const cmd = decoder.decode(plain); api.commands.push(cmd); this.reads = 0;
    this.command = cmd;
    this.response = api.replies[cmd] ?? defaults[cmd] ?? `OK ${cmd}: ESP_OK`;
+   if (cmd.startsWith('ble-pass-') && !(cmd in api.replies)) {
+    const pass = api.pass ??= { mode:'auto', configured:false, enabled:false, confirmed:false, rf:'off' };
+    if (cmd === 'ble-pass-enable on confirm') pass.confirmed = pass.enabled = true;
+    if (cmd === 'ble-pass-enable on' && pass.confirmed) pass.enabled = true;
+    if (cmd === 'ble-pass-enable off') pass.enabled = false;
+    if (cmd === 'ble-pass-mode awake') pass.mode = 'awake';
+    if (/^ble-pass-commit \d+$/.test(cmd)) pass.configured = true;
+    this.response = 'OK ' + JSON.stringify(pass);
+   }
    if (cmd.startsWith('trace ') && !(cmd in api.replies)) {
     const start = Number(cmd.split(' ')[1]);
     this.response = start >= api.traceLength ? 'OK end' : 'OK ' + Array.from({length: Math.min(8, api.traceLength - start)}, (_, i) => `${start + i} 00000003 4 00000000 00000001`).join('\n');
@@ -45,20 +130,22 @@ MOCK = r'''
    if (api.disconnectOn === cmd) setTimeout(() => device.gatt.disconnect(), 30);
    if (cmd === 'rescue-download') setTimeout(() => device.gatt.disconnect(), 350);
   }); }
-  emit(bytes) {
-   const padded = new Uint8Array(bytes.length + 4); padded.set(bytes, 2);
-   this.value = new DataView(padded.buffer, 2, bytes.length);
+  async emit(bytes) {
+   const s = this.mySess || sess;
+   const u8 = Uint8Array.from(bytes);
+   const sealed = s ? await sealS2c(s, this.id, u8) : u8;
+   this.value = toView(sealed);
    this.dispatchEvent(new Event('characteristicvaluechanged'));
   }
  }
- const device = new EventTarget(); device.name = 'EPASS-BMC'; device.id = 'test-device-01';
+ const device = new EventTarget(); device.name = 'EPASS-1234'; device.id = 'test-device-01';
  device.gatt = {
   connected: false,
   async connect() {
    this.connected = true; api.connects++;
-   if (api.chars) api.oldChars.push(api.chars);
-   api.chars = Object.fromEntries([2,3,4,5].map(id => [id, new Characteristic(id)]));
-   return { getPrimaryService: async () => ({ getCharacteristic: async uuid => api.chars[Number(uuid[7])] }) };
+   if (api.chars) { for (const c of Object.values(api.chars)) c.mySess = sess; api.oldChars.push(api.chars); }
+   api.chars = Object.fromEntries([2,3,4,5,10].map(id => [id, new Characteristic(id)]));
+   return { getPrimaryService: async () => ({ getCharacteristic: async u => api.chars[parseInt(u.slice(6, 8), 16)] }) };
   },
   disconnect() { this.connected = false; sessionStorage.setItem('mockGattDisconnected', 'yes'); device.dispatchEvent(new Event('gattserverdisconnected')); }
  };
@@ -73,7 +160,17 @@ class WebConsoleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(headless=True, executable_path='/usr/bin/google-chrome', args=['--no-sandbox', '--disable-dev-shm-usage'])
+        candidates = [Path('/usr/bin/google-chrome'), Path('/usr/bin/chromium'), Path('/usr/bin/chromium-browser')]
+        cache = Path.home() / '.cache/ms-playwright'
+        if cache.is_dir():
+            candidates.extend(sorted(cache.glob('chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell'), reverse=True))
+            candidates.extend(sorted(cache.glob('chromium-*/chrome-linux*/chrome'), reverse=True))
+        kwargs = {'headless': True, 'args': ['--no-sandbox', '--disable-dev-shm-usage']}
+        for cand in candidates:
+            if cand.exists():
+                kwargs['executable_path'] = str(cand)
+                break
+        cls.browser = cls.pw.chromium.launch(**kwargs)
         (ROOT / 'build/web-test').mkdir(parents=True, exist_ok=True)
 
     @classmethod
@@ -104,6 +201,68 @@ class WebConsoleTests(unittest.TestCase):
         self.page.click('#refreshBtn')
         self.page.wait_for_function('([cmd, before]) => bleMock.completed.filter(x=>x===cmd).length > before', arg=[last_command, before])
 
+    def test_streetpass_first_activation(self):
+        self.connect()
+        page = self.page
+        page.set_default_timeout(5000)
+        page.click('#streetpassDetails summary')
+        page.click('#spEnableBtn')
+        page.wait_for_selector('#spNotice[open]')
+        self.assertIn('请文明用语', page.inner_text('#spNotice'))
+        self.assertEqual(page.locator('#spNotice strong').count(), 4)
+        self.assertEqual(page.locator('#spNotice strong').first.evaluate("el => getComputedStyle(el).color"),
+                         'rgb(255, 119, 119)')
+        self.assertEqual(page.evaluate('document.activeElement.value'), 'cancel')
+        page.keyboard.press('Enter')
+        page.wait_for_selector('#spNotice', state='hidden')
+        self.assertFalse(page.evaluate("bleMock.commands.some(c => c.startsWith('ble-pass-enable '))"))
+        page.click('#spEnableBtn')
+        page.click('#spNotice button[value=confirm]')
+        page.wait_for_selector('#spEnableBtn[aria-checked=true]')
+        page.click('#spEnableBtn')
+        page.wait_for_selector('#spEnableBtn[aria-checked=false]')
+        page.click('#spEnableBtn')
+        page.wait_for_selector('#spEnableBtn[aria-checked=true]')
+        page.evaluate('bleMock.pass.enabled = false')
+        page.click('#spEnableBtn')
+        page.wait_for_selector('#spEnableBtn[aria-checked=false]')
+        self.assertEqual(page.evaluate("bleMock.commands.filter(c => c.startsWith('ble-pass-enable '))"),
+                         ['ble-pass-enable on confirm', 'ble-pass-enable off', 'ble-pass-enable on'])
+
+    def test_streetpass_first_card(self):
+        self.connect()
+        page = self.page
+        page.set_default_timeout(5000)
+        page.click('#streetpassDetails summary')
+        page.wait_for_selector('#spEnableBtn:enabled')
+        page.select_option('#spModeSelect', 'awake')
+        page.click('#spApplyModeBtn')
+        page.wait_for_function("bleMock.completed.includes('ble-pass-mode awake')")
+        page.fill('#spNameInput', '草稿')
+        page.click('#spCommitBtn')
+        page.wait_for_function("document.getElementById('spStateValue').textContent === '已配置 / off'")
+        self.assertFalse(page.is_visible('#spNotice'))
+        self.assertFalse(page.evaluate("bleMock.commands.some(c => c.startsWith('ble-pass-enable '))"))
+        self.assertEqual(page.get_attribute('#spEnableBtn', 'aria-checked'), 'false')
+
+    def test_streetpass_badges(self):
+        self.page.click('#streetpassDetails summary')
+        badges = self.page.locator('[data-sp-preset]')
+        self.assertEqual(badges.count(), 24)
+        canvas = self.page.locator('#spCanvas')
+        images = set()
+        for i in range(badges.count()):
+            button = badges.nth(i)
+            button.click()
+            image = canvas.evaluate('c => c.toDataURL()')
+            self.assertEqual(button.locator('canvas').evaluate('c => c.toDataURL()'), image)
+            images.add(image)
+        self.assertEqual(len(images), badges.count())
+        canvas.click(position={'x': 2, 'y': 2})
+        self.assertNotEqual(canvas.evaluate('c => c.toDataURL()'), image)
+        badges.last.click()
+        self.assertEqual(canvas.evaluate('c => c.toDataURL()'), image)
+
     def test_diagnostics_and_state_changes(self):
         self.connect()
         expected = {
@@ -115,7 +274,8 @@ class WebConsoleTests(unittest.TestCase):
         }
         for field, value in expected.items():
             self.assertEqual(self.page.locator('#' + field).text_content(), value)
-        self.assertEqual(self.page.evaluate('bleMock.commands.slice(0, 7)'), ['status', 'power-status', 'charger-status', 'pm-status', 'ble-adv-status', 'ota-status', 'wifi-status'])
+        self.assertRegex(self.page.evaluate('bleMock.commands[0]'), r'^time \d{10} -?\d+$')
+        self.assertEqual(self.page.evaluate('bleMock.commands.slice(1, 8)'), ['status', 'power-status', 'charger-status', 'pm-status', 'ble-adv-status', 'ota-status', 'wifi-status'])
         self.page.evaluate("""bleMock.replies['power-status'] = 'OK state=3 armed=0 mainsys=0 epoch=4 boot_attempts=3 key_gpio=9 key_level=0 key_stable=1 key_released=0 key_edges=5';
             bleMock.replies['ota-status'] = 'OK pending=1 requested=1 stage=2 state=3 session=42 ack=7 consumed=4096 durable=2048 error=0';""")
         self.refresh()
@@ -150,6 +310,25 @@ class WebConsoleTests(unittest.TestCase):
         self.refresh('status')
         self.page.wait_for_timeout(200)
         self.assertEqual(self.page.evaluate("bleMock.commands.filter(x => x !== 'status')"), before)
+
+    def test_discharge_runtime(self):
+        self.connect()
+        for seconds, age, text in [(9586, 100, '约 160 分钟'), (0, 0, '约 0 分钟'),
+                                    (-1, 100, '—'), (9586, 6000, '—')]:
+            data = f'OK bat_valid=1 bat_mv=3656 bat_filt_mv=3656 bat_soc=60 bat_age_ms={age} bat_tte_s={seconds} bat_est_ma=340'
+            self.page.evaluate("data => bleMock.replies['power-status'] = data", data)
+            self.refresh()
+            self.assertEqual(self.page.locator('#runtimeValue').text_content(), text)
+            self.assertEqual(self.page.locator('#estimatedMaValue').text_content(),
+                             '340 mA' if text != '—' else '—')
+
+    def test_charge_time_to_full(self):
+        self.connect()
+        self.assertEqual(self.page.locator('#chargeEtaValue').text_content(), '—')
+        for seconds, text in [(2138, '约 36 分钟'), (0, '已充满'), (-1, '—')]:
+            self.page.evaluate("seconds => bleMock.replies['power-status'] = 'OK bat_valid=1 bat_mv=4200 bat_filt_mv=4200 bat_soc=92 bat_age_ms=100 bat_ttf_s=' + seconds", seconds)
+            self.refresh()
+            self.assertEqual(self.page.locator('#chargeEtaValue').text_content(), text)
 
     def test_battery_charger_and_temperature_states(self):
         self.connect()
@@ -190,7 +369,8 @@ class WebConsoleTests(unittest.TestCase):
         self.connect()
         self.page.click('#powerSettings > summary')
         self.assertEqual(self.page.locator('#pmMode').input_value(), 'modem')
-        self.assertEqual(self.page.locator('#advMode').input_value(), 'slow')
+        self.assertEqual(self.page.locator('#advMode').input_value(), 'auto')
+        self.assertEqual(self.page.locator('#advModeValue').text_content(), '自动（慢速）')
         self.assertEqual(self.page.locator('#advActiveValue').text_content(), '已连接，广播暂停')
         self.assertEqual(self.page.locator('#advNextValue').text_content(), '250 ms–500 ms')
         self.page.select_option('#pmMode', 'balanced')
@@ -205,9 +385,13 @@ class WebConsoleTests(unittest.TestCase):
         self.page.click('#applyPmBtn')
         self.page.wait_for_function("document.getElementById('pmModeValue').textContent === '均衡'")
         self.page.select_option('#advMode', 'fast')
-        self.page.evaluate("bleMock.replies['ble-adv fast'] = bleMock.replies['ble-adv-status'] = 'OK mode=fast connected=1 advertising=0 next_min_us=30000 next_max_us=60000 pending=1'")
+        self.page.evaluate("bleMock.replies['ble-adv fast'] = bleMock.replies['ble-adv-status'] = 'OK mode=fast policy=manual connected=1 advertising=0 next_min_us=30000 next_max_us=60000 pending=1'")
         self.page.click('#applyAdvBtn')
         self.page.wait_for_function("document.getElementById('advPendingValue').textContent === '等待下次广播'")
+        self.page.select_option('#advMode', 'auto')
+        self.page.evaluate("bleMock.replies['ble-adv auto'] = bleMock.replies['ble-adv-status'] = 'OK mode=fast policy=auto connected=1 advertising=0 next_min_us=30000 next_max_us=60000 pending=0'")
+        self.page.click('#applyAdvBtn')
+        self.page.wait_for_function("document.getElementById('advModeValue').textContent === '自动（快速）'")
         self.assertEqual(self.page.locator('#advNextValue').text_content(), '30 ms–60 ms')
         self.assertEqual(self.page.evaluate('bleMock.maxActive'), 1)
         self.page.screenshot(path=str(ROOT / 'build/web-test/power-settings.png'), full_page=True)

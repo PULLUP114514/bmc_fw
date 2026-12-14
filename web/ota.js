@@ -1,10 +1,122 @@
 (() => {
   'use strict';
-  const $ = id => document.getElementById(id), uuid = n => `6e40000${n}-b5a3-f393-e0a9-e50e24dcca9e`;
-  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 4: 4<<20, 5: 32<<20, 6: 63488, 7: 1536<<10};
+  const $ = id => document.getElementById(id), uuid = n => `6e4000${n.toString(16).padStart(2, '0')}-b5a3-f393-e0a9-e50e24dcca9e`;
+  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 4: 4<<20, 5: 32<<20, 7: 1536<<10};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  let device, chars, httpToken = null, busy = false, cancelled = false, completed = false, completedBmc = false;
-  const connected = () => Boolean(httpToken || device?.gatt.connected);
+  let device, chars, bleCipher = null, cleanupAuth = null, httpToken = null, busy = false, cancelled = false, completed = false, completedBmc = false;
+  const connected = () => Boolean(httpToken || (device?.gatt.connected && bleCipher));
+  const bleEnc = new TextEncoder(), bleDec = new TextDecoder(), BOND_STORE = 'epass_ble_bonds_v1';
+  const toU8 = v => v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength);
+  const cat = (...a) => { const o = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+  const hexOf = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  const unhex = h => Uint8Array.from({ length: h.length / 2 }, (_, i) => parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  const u8eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const le32 = n => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, true); return b; };
+  const loadBonds = () => { try { return JSON.parse(globalThis.localStorage?.getItem(BOND_STORE) || '{}').bonds || {}; } catch (_) { return {}; } };
+  const saveBonds = bonds => { try { globalThis.localStorage?.setItem(BOND_STORE, JSON.stringify({ version: 1, bonds })); } catch (_) {} };
+  const hmac256 = async (k, m) => new Uint8Array(await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', k, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), m));
+  const hkdf256 = async (salt, ikm, info, len) => {
+    const prk = await hmac256(salt.length ? salt : new Uint8Array(32), ikm);
+    const out = []; let prev = new Uint8Array(0), tot = 0, c = 1;
+    while (tot < len) { prev = await hmac256(prk, cat(prev, info, new Uint8Array([c++]))); out.push(prev); tot += prev.length; }
+    return cat(...out).subarray(0, len);
+  };
+  async function makeCipher(kC2s, kS2c, salt) {
+    const encK = await crypto.subtle.importKey('raw', kC2s, 'AES-GCM', false, ['encrypt']);
+    const decK = await crypto.subtle.importKey('raw', kS2c, 'AES-GCM', false, ['decrypt']);
+    const c2s = new Map(), s2c = new Map(), cache = new Map();
+    const na = (d, id, q) => { const s = le32(q); return { iv: cat(new Uint8Array([d, id, 0, 0]), salt, s), aad: cat(new Uint8Array([d, id]), s) }; };
+    return {
+      async seal(id, plain) {
+        const q = (c2s.get(id) || 0) + 1, { iv, aad } = na(0, id, q);
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, encK, plain));
+        c2s.set(id, q); return cat(le32(q), ct);
+      },
+      async open(id, raw, allowRepeat = false) {
+        const p = toU8(raw); if (p.length < 20) throw Error('AEAD 帧过短');
+        const q = new DataView(p.buffer, p.byteOffset, 4).getUint32(0, true);
+        if (!q || q === 0xffffffff) throw Error('AEAD 序号无效');
+        const c = cache.get(id);
+        if (allowRepeat && c && c.q === q) { if (u8eq(c.p, p)) return c.pt.slice(); throw Error('AEAD 重放被篡改'); }
+        if (q <= (s2c.get(id) || 0)) throw Error('AEAD 序号回退');
+        const { iv, aad } = na(1, id, q);
+        const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, decK, p.subarray(4)));
+        s2c.set(id, q); if (allowRepeat) cache.set(id, { q, p: p.slice(), pt: pt.slice() }); return pt;
+      }
+    };
+  }
+  async function authBle(service) {
+    if (!crypto.subtle) throw Error('Web Bluetooth 加密会话需要 HTTPS 或 localhost');
+    if (cleanupAuth) { try { cleanupAuth(); } catch (_) {} cleanupAuth = null; }
+    const auth = await service.getCharacteristic(uuid(10));
+    const queue = []; let waiter = null;
+    const onAuth = e => { const b = toU8(e.target.value).slice(); if (waiter) { const r = waiter; waiter = null; r(b); } else queue.push(b); };
+    auth.addEventListener('characteristicvaluechanged', onAuth);
+    await auth.startNotifications();
+    cleanupAuth = () => auth.removeEventListener('characteristicvaluechanged', onAuth);
+    const nextAuth = (ms = 15000) => new Promise((res, rej) => {
+      if (queue.length) return res(queue.shift());
+      const t = setTimeout(async () => { waiter = null; try { res(toU8(await auth.readValue()).slice()); } catch (e) { rej(e); } }, ms);
+      waiter = b => { clearTimeout(t); res(b); };
+    });
+    const exch = async (p, ms = 15000) => { queue.length = 0; await auth.writeValueWithResponse(p); return nextAuth(ms); };
+    const chk = p => { if (p.length >= 2 && p[0] === 0x7f) { const e = Error(`BLE 认证错误 (0x${p[1].toString(16)})`); e.code = p[1]; throw e; } };
+    const hello = JSON.parse(bleDec.decode(toU8(await auth.readValue())));
+    if ((hello.v ?? hello.ver) !== 1 || !hello.id) throw Error('无效的 HELLO');
+    const devId = String(hello.id).toLowerCase(), devMac = unhex(devId), bonds = loadBonds();
+    hello.alias = String(('name' in hello ? hello.name : hello.alias) || '');
+    hello.default_name = String(hello.default_name || `EPASS-${devId.slice(-4).toUpperCase()}`);
+    let bond = bonds[devId] || null;
+    if (bond) {
+      try {
+        const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+        const pkC = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+        const nc = crypto.getRandomValues(new Uint8Array(16)), bid = unhex(bond.bond_id), ltk = unhex(bond.ltk);
+        const ack = await exch(cat(new Uint8Array([0x10, 1]), bid, nc, pkC)); chk(ack);
+        const salt = ack.subarray(2, 6), ns = ack.subarray(6, 22), pkS = ack.subarray(22, 87), tagS = ack.subarray(87, 103);
+        const peer = await crypto.subtle.importKey('raw', pkS, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+        const z = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, kp.privateKey, 256));
+        const okm = await hkdf256(cat(nc, ns), cat(z, ltk), cat(bleEnc.encode('epass-ble-resume-v1'), devMac, bid, pkC, pkS, salt), 64);
+        const kC2s = okm.subarray(0, 16), kS2c = okm.subarray(16, 32), kConf = okm.subarray(32, 64);
+        if (!u8eq((await hmac256(kConf, cat(bleEnc.encode('S2C'), nc, ns))).subarray(0, 16), tagS)) throw Error('设备认证校验失败');
+        const okPkt = await exch(cat(new Uint8Array([0x12]), (await hmac256(kConf, cat(bleEnc.encode('C2S'), nc, ns))).subarray(0, 16))); chk(okPkt);
+        return makeCipher(kC2s, kS2c, salt);
+      } catch (e) { if (e.code === 4) { delete bonds[devId]; saveBonds(bonds); bond = null; } else throw e; }
+    }
+    const mode = hello.rescue ? 3 : hello.pairable ? 2 : 0;
+    if (!mode) throw Error('设备尚未配对：请在设备「设置 → 蓝牙与设备 → 配对新设备」或长按电源键 5 秒进入齿轮救援态。');
+    const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const pkC = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)), nm = bleEnc.encode('web-ota');
+    const cmt = await exch(cat(new Uint8Array([0x20, 1, mode]), pkC, new Uint8Array([nm.length]), nm)); chk(cmt);
+    const pkS = cmt.subarray(2, 67), commit = cmt.subarray(67, 99), nc = crypto.getRandomValues(new Uint8Array(16));
+    const rev = await exch(cat(new Uint8Array([0x22]), nc)); chk(rev);
+    const ns = rev.subarray(1, 17);
+    if (!u8eq(await sha256(cat(bleEnc.encode('epass-ble-commit-v1'), pkS, pkC, ns)), commit)) throw Error('PAIR 承诺校验失败');
+    const peer = await crypto.subtle.importKey('raw', pkS, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const z = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, kp.privateKey, 256));
+    const okm = await hkdf256(cat(nc, ns), z, cat(bleEnc.encode('epass-ble-pair-v1'), new Uint8Array([mode]), devMac, pkC, pkS), 100);
+    const ltk = okm.subarray(0, 32), kC2s = okm.subarray(32, 48), kS2c = okm.subarray(48, 64), kConf = okm.subarray(64, 96), salt = okm.subarray(96, 100);
+    if (mode === 2) {
+      const h = await sha256(cat(bleEnc.encode('epass-ble-nc-v1'), devMac, pkC, pkS, nc, ns));
+      const code = String(new DataView(h.buffer, h.byteOffset, 4).getUint32(0, false) % 1000000).padStart(6, '0');
+      notice(`请核对设备屏幕上的 6 位配对码：${code.slice(0, 3)} ${code.slice(3)}，并在设备侧键确认。`);
+    } else notice('设备处于统一齿轮救援态：请在 15 秒内短按一次设备电源键确认配对…');
+    let st = await exch(cat(new Uint8Array([0x24]), new Uint8Array(8), (await hmac256(kConf, cat(bleEnc.encode('PAIR-C2S'), nc, ns))).subarray(0, 16))); chk(st);
+    const dl = Date.now() + 35000;
+    while (st.length === 2 && st[0] === 0x25 && st[1] === 1) { if (Date.now() > dl) throw Error('配对确认超时'); st = await nextAuth(1000); chk(st); }
+    const bid = st.subarray(2, 10), tagS = st.subarray(10, 26);
+    if (!u8eq((await hmac256(kConf, cat(bleEnc.encode('PAIR-S2C'), bid, nc, ns))).subarray(0, 16), tagS)) throw Error('PAIR 确认校验失败');
+    bonds[devId] = { device_id: devId, bond_id: hexOf(bid), ltk: hexOf(ltk), alias: hello.alias || '', default_name: hello.default_name || '' };
+    saveBonds(bonds);
+    return makeCipher(kC2s, kS2c, salt);
+  }
+  function isOpenSbiFit(data) {
+    if (data.length < 40) return false;
+    const header = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    return header.getUint32(0) === 0xd00dfeed &&
+           header.getUint32(4) === data.length &&
+           new TextDecoder().decode(data.subarray(0, 512)).includes('ePass Next OpenSBI\0');
+  }
   function notice(text) { $('notice').textContent = text; }
   function controls() { $('connect').disabled = busy || Boolean(httpToken); for (const id of ['wifiSta','wifiAp','wifiStop']) $(id).disabled = busy || !device?.gatt.connected; $('start').disabled = busy || !connected(); $('abort').disabled = !busy; $('boot').disabled = busy || !completed || !connected(); }
   function crc32(bytes) { let crc = 0xffffffff; for (const byte of bytes) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1)); } return (crc ^ 0xffffffff) >>> 0; }
@@ -14,10 +126,11 @@
     [MAGIC, op, session, seq, offset, payload.length, 0, 0].forEach((v, i) => view.setUint32(i * 4, v, true));
     packet.set(payload, 32); view.setUint32(2048, crc32(packet.subarray(0, 2048)), true); return packet;
   }
-  async function bind() { const server = await device.gatt.connect(), service = await server.getPrimaryService(uuid(1)); chars = {}; for (const n of [4,6,7]) chars[n] = await service.getCharacteristic(uuid(n)); }
+  async function bind() { const server = await device.gatt.connect(), service = await server.getPrimaryService(uuid(1)); bleCipher = await authBle(service); chars = {}; for (const n of [4,6,7]) chars[n] = await service.getCharacteristic(uuid(n)); }
   async function read() {
-    const data = httpToken ? new DataView(await request('/v1/status')) : await chars[7].readValue();
-    return decodeStatus(data);
+    if (httpToken) return decodeStatus(new DataView(await request('/v1/status')));
+    const pt = await bleCipher.open(7, await chars[7].readValue(), false);
+    return decodeStatus(new DataView(pt.buffer, pt.byteOffset, pt.byteLength));
   }
   function decodeStatus(data) {
     if (data.byteLength !== 32 || data.getUint32(0, true) !== MAGIC) throw Error('OTA 状态格式不兼容');
@@ -28,9 +141,9 @@
   }
   async function control(command) {
     if(httpToken) { const reply=new TextDecoder().decode(await request('/v1/control',command)); if(!reply.startsWith('OK ')) throw Error('设备未确认控制命令'); return reply.slice(3).trim(); }
-    await chars[4].writeValueWithResponse(new TextEncoder().encode(command));
+    await chars[4].writeValueWithResponse(await bleCipher.seal(4, new TextEncoder().encode(command)));
     const deadline = Date.now()+60000;
-    while (Date.now()<deadline) { const reply = new TextDecoder().decode(await chars[4].readValue()); if (reply.startsWith('OK ')) return reply.slice(3).trim(); if (/^(ERR|ERROR)/.test(reply)) throw Error(reply); await sleep(100); }
+    while (Date.now()<deadline) { const reply = new TextDecoder().decode(await bleCipher.open(4, await chars[4].readValue(), true)); if (reply.startsWith('OK ')) return reply.slice(3).trim(); if (/^(ERR|ERROR)/.test(reply)) throw Error(reply); await sleep(100); }
     throw Error(`${command} 控制回复超时`);
   }
   async function stage(expected) { const deadline = Date.now()+60000; while(Date.now()<deadline) { if(cancelled) throw Error('用户中止'); if((await read()).stage===expected) return; await sleep(100); } throw Error(`等待 stage ${expected} 超时`); }
@@ -45,8 +158,8 @@
         if(s.session===session && s.seq===seq) { if(s.consumed!==expected || (op===12 && s.state!==4)) throw Error('ACK 进度或 END 状态不符'); showProgress(s,session,seq); return s; }
         if(s.session===session && s.seq>seq) throw Error('设备序号超过当前帧');
         if(!sent && s.state!==2) {
-          // Web Bluetooth 不提供协商 MTU，使用兼容的 20 字节 ATT 载荷。
-          for(let offset=0;offset<packet.length;offset+=16) { if(cancelled) throw Error('用户中止'); const bytes=packet.subarray(offset,offset+16), part=new Uint8Array(4+bytes.length); new DataView(part.buffer).setUint32(0,offset,true); part.set(bytes,4); await chars[6].writeValueWithResponse(part); }
+          // 20 字节明文 + 20 字节 AEAD = 40 字节线缆帧，远低于认证后最小 MTU 128。
+          for(let offset=0;offset<packet.length;offset+=16) { if(cancelled) throw Error('用户中止'); const bytes=packet.subarray(offset,offset+16), part=new Uint8Array(4+bytes.length); new DataView(part.buffer).setUint32(0,offset,true); part.set(bytes,4); await chars[6].writeValueWithResponse(await bleCipher.seal(6, part)); }
           sent=true;
         }
         await sleep(50);
@@ -67,8 +180,8 @@
     if(s.consumed!==expected || (count && op===12 && s.state!==4)) throw Error('ACK 进度或 END 状态不符');
     return count;
   }
-  async function sendBatch(packets) {
-    if(packets.length<1 || packets.length>16) throw Error('HTTP 批次必须为 1..16 帧');
+  async function sendBatch(packets,limit=16) {
+    if(packets.length<1 || packets.length>limit) throw Error(`HTTP 批次必须为 1..${limit} 帧`);
     const first=new DataView(packets[0].buffer), session=first.getUint32(8,true), seq=first.getUint32(12,true);
     packets.forEach((packet,i)=>{const view=new DataView(packet.buffer);if(packet.length!==2052 || view.getUint32(8,true)!==session || view.getUint32(12,true)!==seq+i || (packets.length>1 && view.getUint32(4,true)!==11)) throw Error('HTTP 批次必须为同会话连续 DATA 帧');});
     const deadline=Date.now()+180000;let recovering=false, pending=packets, confirmed=0;
@@ -94,18 +207,33 @@
     }
     throw Error('HTTP 批次超时；尚未确认，设备可能仍在处理');
   }
-  async function load(file,target) { if(!Object.hasOwn(limits,target) || !file || file.size<1 || file.size>limits[target]) throw Error('请选择文件，且大小不得超过目标限制'); if(target===2 && file.size % (128<<10)) throw Error('rootfs UBI 镜像必须按 128 KiB 对齐'); if(target===6 && file.size % 4) throw Error('touch raw 固件必须按 4 字节对齐'); const data=new Uint8Array(await file.arrayBuffer()); if(target===7 && (data.length<288 || data[0]!==0xe9)) throw Error('BMC 固件必须是至少 288 字节、以 E9 开头的 ESP raw app 镜像'); const hash=await sha256(data); return {data,hash}; }
+  async function load(file,target) { if(!Object.hasOwn(limits,target) || !file || file.size<1 || file.size>limits[target]) throw Error('请选择文件，且大小不得超过目标限制'); if(target===2 && file.size % (128<<10)) throw Error('rootfs UBI 镜像必须按 128 KiB 对齐'); const data=new Uint8Array(await file.arrayBuffer()); if(target===7 && (data.length<288 || data[0]!==0xe9)) throw Error('BMC 固件必须是至少 288 字节、以 E9 开头的 ESP raw app 镜像'); if(target===3 && !isOpenSbiFit(data)) throw Error('请选择独立的 opensbi.itb'); const hash=await sha256(data); return {data,hash}; }
+  async function imageBatchLimit(target) {
+    if(target===7) return 1;
+    if(!httpToken || ![1,2,3,5].includes(target)) return 16;
+    try {
+      const raw=await request('/v1/capabilities');
+      const caps=JSON.parse(new TextDecoder().decode(raw));
+      const limit=caps?.ota_fast_batch;
+      return Number.isInteger(limit) && limit>=1 && limit<=128 ? limit : 16;
+    } catch(error) {
+      if(error instanceof SyntaxError || [404,405].includes(error.status)) return 16;
+      throw error;
+    }
+  }
+
   async function upload(image,target) {
     const {data,hash}=image; let session=0; while(!session) session=crypto.getRandomValues(new Uint32Array(1))[0];
     $('received').max=$('durable').max=data.length; $('received').value=$('durable').value=0;
     const payload=new Uint8Array(40), view=new DataView(payload.buffer); view.setUint32(0,data.length,true); view.setUint32(4,target,true); payload.set(hash,8);
     await send(frame(10,session,1,0,payload)); let seq=2;
+    const limit=await imageBatchLimit(target);
     let batch=[];
     for(let offset=0;offset<data.length;offset+=2016) {
       const packet=frame(11,session,seq++,offset,data.subarray(offset,offset+2016));
-      if(httpToken) {batch.push(packet);if(batch.length===16){await sendBatch(batch);batch=[];}} else await send(packet);
+      if(httpToken) {batch.push(packet);if(batch.length===limit){await sendBatch(batch,limit);batch=[];}} else await send(packet);
     }
-    if(batch.length) await sendBatch(batch);
+    if(batch.length) await sendBatch(batch,limit);
     const end=await send(frame(12,session,seq,data.length));
     if(![4,5].includes(target) && end.durable!==data.length) throw Error('END 持久化字节数不符');
   }
@@ -115,7 +243,7 @@
     const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),timeoutMs);
     try {
       const response=await fetch(path,{method:body===undefined?'GET':'POST',body,headers:{Authorization:`Bearer ${httpToken}`,'Content-Type':typeof body==='string'?'text/plain':'application/octet-stream'},signal:controller.signal,cache:'no-store',redirect:'error'});
-      if(!response.ok) {const error=Error(`设备 HTTP ${response.status}；更新未确认`);error.retryable=response.status===504;throw error;}
+      if(!response.ok) {const error=Error(`设备 HTTP ${response.status}；更新未确认`);error.status=response.status;error.retryable=response.status===504;throw error;}
       return await response.arrayBuffer();
     } catch(error) {if(error.name==='TypeError' || error.name==='AbortError') error.retryable=true;throw error;} finally { clearTimeout(timer); }
   }
@@ -168,15 +296,15 @@
   $('wifiStop').onclick=async()=>{busy=true;controls();try{await control('wifi-stop');$('wifiOpen').hidden=true;$('wifiOpen').removeAttribute('href');$('apPassword').value='';$('wifiInfo').textContent='Wi-Fi 已停止';notice('Wi-Fi 已停止');}catch(e){notice(e.message);}finally{busy=false;controls();}};
   if(typeof location!=='undefined' && location.protocol==='http:') {
     const params=new URLSearchParams(location.hash.slice(1)), token=params.get('token');
-    if(token) {httpToken=token;history.replaceState(null,'',location.pathname+location.search);notice('已接入设备 Wi-Fi 上传页；请选择更新镜像，更新 D1s 或 CH32 时还需完整 U-Boot。');$('wifiSetup').hidden=true;}
+    if(token) {httpToken=token;history.replaceState(null,'',location.pathname+location.search);notice('已接入设备 Wi-Fi 上传页；请选择更新镜像，更新 D1s 时还需完整 U-Boot。');$('wifiSetup').hidden=true;}
   }
-  $('connect').onclick=async()=>{ try { if(!navigator.bluetooth) throw Error('此浏览器不支持 Web Bluetooth，请使用支持的 Chrome / Edge'); device=await navigator.bluetooth.requestDevice({filters:[{services:[uuid(1)]}]}); device.addEventListener('gattserverdisconnected',()=>{notice('蓝牙已断开');controls();}); await bind(); await read(); notice('BMC 已连接'); } catch(e){notice(e.message);} finally{controls();} };
+  $('connect').onclick=async()=>{ try { if(!navigator.bluetooth) throw Error('此浏览器不支持 Web Bluetooth，请使用支持的 Chrome / Edge'); device=await navigator.bluetooth.requestDevice({filters:[{services:[uuid(1)]}]}); device.addEventListener('gattserverdisconnected',()=>{bleCipher=null;notice('蓝牙已断开');controls();}); await bind(); await read(); notice('BMC 已连接'); } catch(e){notice(e.message);} finally{controls();} };
   $('start').onclick=async()=>{
     busy=true;cancelled=false;completed=false;completedBmc=false;controls();
     try {
       const target=Number($('target').value), image=await load($('file').files[0],target);
       const images=[{image,target}], seen=new Set([target]);
-      for(const [id,extraTarget] of [['extraBoot',1],['extraRootfs',2],['extraUboot',3],['extraTouch',6],['extraBmc',7]]) {const file=$(id).files[0];if(!file) continue;if(target===5 || seen.has(extraTarget)) throw Error('仅校验不能追加目标，且更新目标不能重复');images.push({image:await load(file,extraTarget),target:extraTarget});seen.add(extraTarget);}
+      for(const [id,extraTarget] of [['extraBoot',1],['extraRootfs',2],['extraOpensbi',3],['extraBmc',7]]) {const file=$(id).files[0];if(!file) continue;if(target===5 || seen.has(extraTarget)) throw Error('仅校验不能追加目标，且更新目标不能重复');images.push({image:await load(file,extraTarget),target:extraTarget});seen.add(extraTarget);}
       const bmc=images.find(entry=>entry.target===7), others=images.filter(entry=>entry.target!==7), uboot=others.length?await load($('ubootFit').files[0],4):null;
       const hex=Array.from(image.hash,b=>b.toString(16).padStart(2,'0')).join(''), expected=$('hash').value.trim().toLowerCase();
       if(expected && (!/^[0-9a-f]{64}$/.test(expected) || expected!==hex)) throw Error('预期 SHA256 与文件不符');

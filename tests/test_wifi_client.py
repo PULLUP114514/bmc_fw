@@ -21,6 +21,32 @@ def ack(session=42, seq=1, consumed=0, durable=0, state=3):
 
 
 class WifiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bmc_uses_one_frame_per_flash_ack(self):
+        updater = ota.HttpUploader('http://127.0.0.1', 'test', progress=lambda _: None)
+        self.addCleanup(updater.close)
+        self.assertEqual(await updater.image_batch_limit(7), 1)
+
+    async def test_authenticated_provision_does_not_reacquire_notify(self):
+        class Encrypted:
+            cipher = object()
+            mtu_size = 247
+            _backend = None
+            def __init__(self):
+                self._backend = self
+                self.sent = []
+            async def _acquire_mtu(self):
+                raise AssertionError("notify already acquired")
+            async def write_gatt_char(self, uuid, value, response):
+                self.sent.append(value)
+            async def read_gatt_char(self, uuid):
+                return b'OK {"state":"ready","mode":"sta","url":"http://192.0.2.1","token":"test"}'
+        peer = Encrypted()
+        class Args:
+            timeout, wifi_ap, wifi_sta, wifi_password = 2, False, "lab", ""
+        url, _ = await ota.provision_wifi(peer, Args())
+        self.assertEqual(url,"http://192.0.2.1")
+        self.assertEqual(peer.sent[-1],b"wifi-status")
+
     def test_provision_encoding_and_limits(self):
         self.assertEqual(ota.wifi_command('网络', ''), 'wifi-sta e7bd91e7bb9c -')
         self.assertLessEqual(len(ota.wifi_command('a'*32, 'b'*63)), 244)
@@ -60,13 +86,17 @@ class WifiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_end_must_complete_and_be_durable(self):
         updater = ota.HttpUploader('http://127.0.0.1', 'test', progress=lambda _: None)
-        async def request(method, path, packet):
+        async def request(method, path, packet=None):
+            if path == '/v1/capabilities':
+                return b'{}'
             op, session, seq, offset, length = struct.unpack_from('<5I', packet, 4)
             return ack(session, seq, offset+(length if op==11 else 0), state=3)
         updater.request = request
         with self.assertRaisesRegex(RuntimeError, 'END'):
             await updater.upload(b'abc', 3)
-        async def request(method, path, packet):
+        async def request(method, path, packet=None):
+            if path == '/v1/capabilities':
+                return b'{}'
             op, session, seq, offset, length = struct.unpack_from('<5I', packet, 4)
             return ack(session, seq, offset+(length if op==11 else 0), state=4 if op==12 else 3)
         updater.request = request
@@ -181,7 +211,13 @@ class WifiTests(unittest.IsolatedAsyncioTestCase):
     async def test_upload_batch_boundaries_and_prefix_validation(self):
         updater = ota.HttpUploader('http://127.0.0.1', 'test', progress=lambda _: None)
         batches = []
-        async def request(method, path, body):
+        cap = None
+        probes = []
+        async def request(method, path, body=None):
+            if path == '/v1/capabilities':
+                self.assertEqual(method, 'GET')
+                probes.append(len(batches))
+                return json.dumps({'ota_fast_batch': cap}).encode()
             packets = [body[i:i+2052] for i in range(0, len(body), 2052)]
             batches.append(packets)
             _, op, session, seq, offset, length, _, _ = struct.unpack_from('<8I', packets[-1])
@@ -196,6 +232,12 @@ class WifiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 updater.check_prefix(data_batch, ota.status(current))
         self.assertEqual(updater.check_prefix(data_batch, ota.status(ack(session, 4, 6048))), 3)
+        self.assertEqual(probes, [1])
+        for cap, sizes in [(128, [128, 2]), (129, [16, 16, 16, 16, 16, 16, 16, 16, 2])]:
+            batches.clear()
+            await updater.upload(bytes(2016 * 130), 5)
+            self.assertEqual([len(b) for b in batches], [1, *sizes, 1])
+        self.assertEqual(probes, [1, 1, 1])
         updater.close()
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js unavailable')

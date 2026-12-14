@@ -3,9 +3,12 @@
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 import glob
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import time
@@ -16,18 +19,34 @@ UART_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 CONTROL = "6e400004-b5a3-f393-e0a9-e50e24dcca9e"
 LOG = "6e400005-b5a3-f393-e0a9-e50e24dcca9e"
 COMMANDS = ("trace-on", "trace-off", "status", "power-status", "charger-status", "pm-status",
-            "ble-adv-status", "otg-on", "otg-off", "hold", "reset", "fel", "c3-download",
-            "rescue-download", "boot", "uart-replay", "log-replay")
+            "ble-adv-status", "ble-bonds", "ble-name", "otg-on", "otg-off", "hold", "reset",
+            "fel", "c3-download", "rescue-download", "rescue-bridge", "boot", "uart-replay", "log-replay", "time-status")
 PM_MODES = ("performance", "modem", "balanced")
+ADV_MODES = ("auto", "fast", "slow", "off")
+AP_CHANNELS = ("1", "6", "11")
+AP_COMMANDS = ("wifi-ap", *(f"wifi-ap {channel}" for channel in AP_CHANNELS))
+
+
+def _load_ble_session():
+    import importlib.util
+    path = Path(__file__).with_name("ble_session.py")
+    spec = importlib.util.spec_from_file_location("ble_session", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 async def command(client, request, timeout=5.0):
-    if (request not in COMMANDS and request not in tuple(f"pm {mode}" for mode in PM_MODES)
-            and request not in ("ble-adv fast", "ble-adv slow")
-            and not (request.startswith("trace ") and request[6:].isdigit())):
+    if (request not in COMMANDS and request not in AP_COMMANDS and request not in tuple(f"pm {mode}" for mode in PM_MODES)
+            and request not in tuple(f"ble-adv {mode}" for mode in ADV_MODES)
+            and request not in ("charger-input 500", "charger-input 1000", "ble-name-set")
+            and not request.startswith("ble-name-set ")
+            and not request.startswith("ble-unpair ")
+            and not (request.startswith("trace ") and request[6:].isdigit())
+            and not re.fullmatch(r"(?:date|time) [0-9]{10} -?[0-9]{1,3}", request)):
         raise ValueError(f"unsupported command: {request}")
     # A successful ATT write confirms queuing; the worker reports completion by read.
-    await client.write_gatt_char(CONTROL, request.encode("ascii"), response=True)
+    await client.write_gatt_char(CONTROL, request.encode("utf-8"), response=True)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -47,11 +66,15 @@ async def command(client, request, timeout=5.0):
 
 
 async def write_uart(client, data):
-    services = getattr(client, "services", None)
-    characteristic = services.get_characteristic(UART_RX) if services else None
-    # BlueZ may not know client.mtu_size yet; the characteristic exposes a safe ATT payload size.
-    payload_size = getattr(characteristic, "max_write_without_response_size", 20)
-    chunk_size = min(244, payload_size) if isinstance(payload_size, int) and payload_size > 0 else 20
+    max_chunk = getattr(client, "max_plaintext_chunk", None)
+    if callable(max_chunk):
+        chunk_size = max_chunk(UART_RX)
+    else:
+        services = getattr(client, "services", None)
+        characteristic = services.get_characteristic(UART_RX) if services else None
+        # BlueZ may not know client.mtu_size yet; the characteristic exposes a safe ATT payload size.
+        payload_size = getattr(characteristic, "max_write_without_response_size", 20)
+        chunk_size = min(224, payload_size) if isinstance(payload_size, int) and payload_size > 0 else 20
     for offset in range(0, len(data), chunk_size):
         await client.write_gatt_char(UART_RX, data[offset:offset + chunk_size], response=True)
 
@@ -203,25 +226,104 @@ async def stream(client, kind, replay=True, duration=None, output=None):
             sink.close()
 
 
-async def main_async(args):
+def _scanner_kwargs(scanner_cls):
+    if sys.platform.startswith("linux") and isinstance(scanner_cls, type):
+        return {"bluez": {"filters": {"Transport": "le"}}}
+    return {}
+
+
+@asynccontextmanager
+async def connect_bmc(address, timeout, *, authenticate=True):
     try:
         from bleak import BleakClient, BleakScanner
     except ImportError:
         raise RuntimeError("缺少 bleak：在 epass_bmc/tools 下执行 uv sync") from None
+
+    mod = _load_ble_session()
+    wanted = address.casefold() if address else None
+    found = asyncio.get_running_loop().create_future()
+
+    def on_advertisement(device, advertisement):
+        if found.done():
+            return
+        matches = (device.address.casefold() == wanted if wanted else
+                   mod.is_epass_advert(device, advertisement))
+        if matches:
+            found.set_result(device)
+
+    async with AsyncExitStack() as connection:
+        async with BleakScanner(on_advertisement, **_scanner_kwargs(BleakScanner)):
+            try:
+                device = await asyncio.wait_for(found, timeout)
+            except asyncio.TimeoutError:
+                target = address or "the BMC service"
+                raise RuntimeError(f"EPASS-BMC advertisement not found for {target}") from None
+            # BlueZ can switch to classic discovery when the LE scan session is released.
+            raw_client = await connection.enter_async_context(BleakClient(device, timeout=timeout))
+        enc = mod.EncryptedBleClient(raw_client, timeout=timeout)
+        if authenticate:
+            await enc.resume()
+        try:
+            yield enc
+        finally:
+            await enc._stop_auth_notify()
+
+
+async def main_async(args):
+    mod = _load_ble_session()
     if args.action == "scan":
-        devices = await BleakScanner.discover(timeout=args.timeout, return_adv=True)
+        try:
+            from bleak import BleakScanner
+        except ImportError:
+            raise RuntimeError("缺少 bleak：在 epass_bmc/tools 下执行 uv sync") from None
+        devices = await BleakScanner.discover(timeout=args.timeout, return_adv=True, **_scanner_kwargs(BleakScanner))
         for device, adv in devices.values():
-            if SERVICE in [uuid.lower() for uuid in adv.service_uuids] or (device.name or "").startswith("EPASS-BMC"):
-                print(f"{device.address}\t{device.name}\tRSSI={adv.rssi}")
+            if mod.is_epass_advert(device, adv):
+                mfg = mod.parse_manufacturer_data(getattr(adv, "manufacturer_data", None))
+                flags = []
+                if mfg and mfg["rescue"]:
+                    flags.append("RESCUE")
+                if mfg and mfg["pairable"]:
+                    flags.append("PAIRABLE")
+                tag = f"\t[{','.join(flags)}]" if flags else ""
+                print(f"{device.address}\t{adv.local_name or device.name}\tRSSI={adv.rssi}{tag}")
         return
-    address = args.address
-    if not address:
-        address = await BleakScanner.find_device_by_filter(
-            lambda _dev, adv: SERVICE in [uuid.lower() for uuid in adv.service_uuids], timeout=args.timeout
-        )
-        if address is None:
-            raise RuntimeError("EPASS-BMC not found; use scan and --address")
-    async with BleakClient(address, timeout=args.timeout) as client:
+    if args.action == "pair":
+        store = mod.BondStore()
+        if args.list:
+            for dev_id, rec in sorted(store.load_all().items()):
+                print(f"{dev_id}\t{rec.get('alias') or rec.get('default_name')}\tbond={rec.get('bond_id')}")
+            return
+        if args.forget:
+            if args.forget == "all":
+                store.clear()
+            elif not store.delete(args.forget):
+                raise RuntimeError(f"unknown local bond: {args.forget}")
+            return
+        qr = mod.parse_ble_pair_qr(args.qr) if args.qr else None
+        async with connect_bmc(args.address, args.timeout, authenticate=False) as client:
+            hello = await client.read_hello()
+            if qr:
+                if hello["id"].lower() != qr["id"]:
+                    raise RuntimeError("device id mismatch with QR")
+                mode, ticket = mod.PAIR_MODE_QR, qr["ticket"]
+            elif hello.get("rescue"):
+                mode, ticket = mod.PAIR_MODE_RESCUE, None
+            elif hello.get("pairable"):
+                mode, ticket = mod.PAIR_MODE_NC, None
+            else:
+                raise RuntimeError("device is not pairable or in rescue mode")
+            rec = await client.pair(
+                mode,
+                ticket=ticket,
+                on_nc_code=lambda code, _h: print(f"NC code: {code}", flush=True),
+                on_rescue_wait=lambda _h: print("Press power key within 15s to confirm...", flush=True),
+            )
+            if args.name is not None:
+                await command(client, "ble-name-set" if args.name == "" else f"ble-name-set {args.name}")
+            print(f"PAIRED {rec['device_id']} bond={rec['bond_id']}")
+        return
+    async with connect_bmc(args.address, args.timeout) as client:
         if args.action == "terminal":
             from bmc_terminal import terminal
             await terminal(client, args)
@@ -236,10 +338,19 @@ async def main_async(args):
             await prepare_download(client, args)
         elif args.action in COMMANDS:
             print(await command(client, args.action))
+        elif args.action == "charger-input":
+            print(await command(client, f"charger-input {args.ma}"))
         elif args.action == "pm":
             print(await command(client, f"pm {args.mode}"))
         elif args.action == "ble-adv":
             print(await command(client, f"ble-adv {args.mode}"))
+        elif args.action == "wifi-ap":
+            request = "wifi-ap" if args.channel is None else f"wifi-ap {args.channel}"
+            print(await command(client, request))
+        elif args.action == "clock":
+            now = datetime.now().astimezone()
+            offset = int(now.utcoffset().total_seconds() / 60)
+            print(await command(client, f"{'time' if args.automatic else 'date'} {int(now.timestamp())} {offset}"))
         else:
             await stream(client, args.action, replay=not args.no_replay, duration=args.duration, output=args.output)
 
@@ -250,6 +361,13 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=float, default=10, help="BLE discovery/connect timeout")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("scan")
+    pair = sub.add_parser("pair", help="Pair with an ePass BLE device (QR/NC/Rescue)")
+    pair.add_argument("--qr", help="mode=ble QR URL")
+    pair.add_argument("--name", help="Set custom UTF-8 alias after pairing")
+    pair.add_argument("--list", action="store_true", help="List saved local bonds")
+    pair.add_argument("--forget", help="Remove local bond by device_id or 'all'")
+    item = sub.add_parser("charger-input", help="Temporary charger input limit for the attached supply")
+    item.add_argument("ma", type=int, choices=(500, 1000))
     terminal = sub.add_parser("terminal", help="Raw APP terminal; Ctrl-] ? for local controls")
     terminal.add_argument("--no-replay", action="store_true")
     terminal.add_argument("--duration", type=float)
@@ -260,8 +378,12 @@ def parse_args(argv=None):
     trace.add_argument("--count", type=int, default=256)
     pm = sub.add_parser("pm", help="Change BMC runtime power mode without rebooting")
     pm.add_argument("mode", choices=PM_MODES)
-    advertising = sub.add_parser("ble-adv", help="Set advertising interval for the next disconnect")
-    advertising.add_argument("mode", choices=("fast", "slow"))
+    advertising = sub.add_parser("ble-adv", help="Select automatic or fixed advertising interval")
+    advertising.add_argument("mode", choices=ADV_MODES)
+    clock = sub.add_parser("clock", help="用主机的日期、时间与 UTC 偏移校时")
+    clock.add_argument("--automatic", action="store_true", help="遵守设备的自动校时开关")
+    ap = sub.add_parser("wifi-ap", help="启动热点，省略信道时自动选择")
+    ap.add_argument("channel", nargs="?", choices=AP_CHANNELS)
     for name in COMMANDS:
         if name != "rescue-download":
             sub.add_parser(name)
@@ -273,7 +395,7 @@ def parse_args(argv=None):
     for name in ("prepare-download", "rescue-download"):
         item = sub.add_parser(name)
         item.add_argument("--uopbridge", default=str(
-            Path(__file__).resolve().parents[2] / "buildroot-next/package/uopbridge/src/boot.sh"))
+            Path(__file__).resolve().parents[2] / "uopbridge/boot.sh"))
         item.add_argument("--xfel", default="xfel")
         item.add_argument("--port", help="Expected uopbridge CDC path")
     return parser.parse_args(argv)

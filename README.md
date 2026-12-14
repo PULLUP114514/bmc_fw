@@ -4,8 +4,8 @@
 目录操作和文件信息查询。构建、命令行用法、协议及验证范围见
 [wifi-files.md](docs/wifi-files.md)。
 
-APP→BMC 控制扩展：运行期 SPI op 4 接收最多 200 字节的 Wi-Fi 命令，并在
-回复偏移 96 返回状态 JSON；仅开放 wifi-ap/wifi-sta/wifi-status/wifi-stop。
+APP→BMC 控制扩展：运行期 SPI op 4 接收最多 200 字节的控制命令，并在
+回复偏移 96 返回对应命令的文本状态。
 op 5 用于正常 Linux 重启期间请求 FEL。控制请求都校验 boot epoch、CRC、
 保留字段及 OTA/关机状态。FEL 在主机实际读取成功 ACK 后延迟一秒执行，
 未读取 ACK 的请求三秒后取消；复位会清除待执行请求。
@@ -16,28 +16,43 @@ Linux 补丁 0025 与设备端 epnbmc 提供 USB 配网和 APP 请求 FEL 入口
 基于 ESP32-C3 / ESP-IDF 6.0.2 的板级管理固件，负责 D1s 启动服务、
 电源与电池管理、串口调试和固件更新。
 
+## USB 维护结束
+
+D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的两种帧。仅更新 NAND 时，U-Boot 发送 `EPASS-DFU-DONE` 请求冷启动。组合更新通过 `EPASS-DFU-NEXT` 把下一次上电改回正常启动，但不立即复位，D1s 继续运行外设桥。主机完成 ESP 写入和回读后才请求重启 BMC。首次从未支持 NEXT 的固件升级时，复位后仍可能再进入 FEL 一次，主机按原端口完成启动。
+
 ## 功能与接口
 
 - **SPI**：在 D1s SPI0 上提供正常 SPL，并承担 APP 电量、版本、READY、关机
   握手和 OTA 数据传输；D1s 的系统镜像存放在独立 SPI1 NAND。
 - **UART**：转发 D1s 控制台，BLE 可分别读取 APP 串口与 BMC 日志。
 - **I²C / GPIO**：连接 BQ25601、采样电池电压，控制 APP 复位、电源和实体按键。
-- **BLE GATT**：设备名 `EPASS-BMC`，服务 UUID
-  `6e400001-b5a3-f393-e0a9-e50e24dcca9e`。同一 UUID 模板的 `0002/0003` 为
-  UART 写入/通知，`0004` 为控制，`0005` 为日志，`0006/0007` 为 OTA 上传/状态。
-- **Wi-Fi HTTP**：BLE 配置 STA/AP 后，使用会话 Bearer token 访问
+- **BLE GATT**：默认广播名 `EPASS-<末4位HEX>`（支持通过 `ble-name-set` 配置最多 32 字节 UTF-8 自定义名并存于 NVS `"ble_cfg"`），主广播携带公司 ID `0xE9A5` 的 4 字节状态/尾号载荷，服务 UUID
+  `6e400001-b5a3-f393-e0a9-e50e24dcca9e`。同一 UUID 模板的 `000a` 为应用层认证特征（ECDH P-256 + HKDF-SHA256 + HMAC-SHA256，支持扫码 `MODE_QR`、6 位比对码 `MODE_NC`、统一齿轮救援按键确认 `MODE_RESCUE` 与前向保密 `RESUME`，NVS 维护 8 槽 LRU 绑定表，不依赖系统 BLE SMP）；认证后 `0002/0003`（UART 写入/通知）、`0004`（控制）、`0005`（日志）、`0006/0007`（OTA 上传/状态）、`0008/0009`（文件与菜单设置）全通道执行 AES-128-GCM AEAD 加密，未认证返回 ATT `0x80`，校验失败返回 `0x81`。协议细则见 [docs/ble-pairing.md](docs/ble-pairing.md)。
+- **BLE 擦身通信（纯离线）**：NimBLE 实例 0 保持 Legacy 可连接管理广播（`0xE9A5` 子类型 `0x01`），实例 1 使用独立随机地址发送不可连接 BLE 5.0 扩展广播（`0xE9A5` 子类型 `0x02`/续片 `0x82`，次级信道 `2M PHY`，最多 480 字节两包封顶，外层明文 8 字节匿名去重 ID + 内层自适应裸 DEFLATE 压缩的 `32×32` 四色 RGB565 图标、16 汉字昵称与 51 汉字签名）并配合被动扫描（`passive=1`）。开机态按 L1（常态高频）/ L2（手机 GATT 已连接降频）/ L3（Wi-Fi、副屏投屏、OTA 或配对窗口期间自动挂起）三级退避；`auto` 模式下关机后保持 `APP_CORE_DIS`/`MAINSYS_DIS` 断电，按 `25..31s` 随机抖动定时唤醒执行 ~260 ms 收发脉冲，收到的压缩帧优先存入 6 KiB `RTC_NOINIT_ATTR` 变长环（30 分钟同人冷却累加计数，满额溢写至 `storage` 分区 4 KiB 裸页），满 24 小时或电量低于 15%（无 VBUS）自动退回纯 Deep-sleep。SPI `reply[13]` 回报未读条数（内核 `ble_pass_unread`）。
+- **Wi-Fi HTTP**：经已认证 BLE 控制通道配置 STA/AP 后，使用会话 Bearer token 访问
   `/v1/control`、`/v1/channels/ota`、`/v1/status`；
   `/v1/bmc/firmware` 用于查询或上传 ESP 应用。ESP 重启后需重新配网获取 token。
 
-控制命令包括 `status`、`power-status`、`boot`、`reset`、`hold`、`fel`、
-`wifi-sta`、`wifi-ap`、`wifi-stop`、`ota-status`、`ota-finish`、`ota-reboot`。
-BLE 调试为单连接服务，未启用配对认证。引脚配置见
+控制命令包括 `status`、`power-status`、`boot`、`reset`、`hold`、`fel`、`rescue-bridge`、
+`wifi-sta`、`wifi-ap`、`wifi-stop`、`ota-status`、`ota-finish`、`ota-reboot`、`ble-bonds`、`ble-unpair`、`ble-name`、`ble-name-set`、`ble-pass-status`、`ble-pass-get`、`ble-pass-enable`、`ble-pass-mode`、`ble-pass-put`、`ble-pass-commit`、`ble-pass-pop`、`ble-pass-clear`、`ble-pass-block`、`ble-pass-unblock`、`ble-pass-reset`（SPI `op 4` 另支持 `ble-pair-open`/`ble-pair-status`/`ble-pair-confirm`/`ble-pair-close`）。
+BLE 调试为单连接加密服务。引脚配置见
 [board_pins.h](main/board_pins.h) 和 [Kconfig](main/Kconfig.projbuild)。
 
-OTA 支持 D1s `boot/rootfs/uboot`、WCH `touch` 和 ESP `bmc`。
-系统/WCH 更新前需要上传完整 U-Boot FIT；只更新 ESP 不需要 FIT。
+OTA 支持 D1s `boot/rootfs/opensbi` 和 ESP `bmc`。系统分区更新前需要上传完整 U-Boot FIT，单独更新 ESP 无需 FIT。CH32 固件与 srgnboot 同属 ESP 应用。首级在 APP READY 前经 SPI0 op 8 按偏移取最多 1952 字节，校验完整摘要后刷写。独立目标 6 已停用。
 ESP 应用写入备用槽，校验后暂存，`ota-finish` 提交，`ota-reboot` 重启。
-不支持跨芯片原子更新或自动健康回滚；ESP OTA 不更新 bootloader、分区表或 SPL。
+分帧自更新未完成且连续 120 秒没有进度时，BMC 保持 pending 并重启进救援。ESP OTA 保留 bootloader 和分区表。
+
+## 日期和时间
+
+BLE 控制特征与 D1s SPI 接受 `date <Unix 秒> <UTC 偏移分钟>` 进行手动校时。
+`tools/bmc_ble.py clock` 会从主机获取这两个值。`time` 使用相同参数，供客户端
+连接时自动校时，也接受携带会话令牌的 Wi-Fi HTTP `/v1/control` 请求。自动校时默认关闭，
+`time-policy 0`、`time-policy 1` 和 `time-policy toggle` 修改存于 C3 NVS 的设置。
+关闭时，自动请求成功返回 `disabled`，时钟保持原值。
+
+`time-status` 依次返回有效位、自动校时开关、UTC 偏移分钟、校时版本号和当前 Unix 秒。
+D1s 启动及收到新一版时间时更新系统时钟。普通 Deep Sleep 保留已校时状态，C3 完全
+掉电后必须重新设时。RTC 慢钟当前使用内部 RC，漂移无法由本机独立测量。
 
 ## 电池充电
 
@@ -56,12 +71,31 @@ BMC 在启动 BLE 和 APP 前配置 BQ25601：输入限流 500 mA、充电电流
 使能位，实际是否充电还取决于 CE、输入及保护条件。电流字段是设定值，
 不是实测电流。`fault` 是当前故障，`latched` 是本次首次读取的历史故障。
 
+台架测试可用 `bmc_ble.py --address <地址> charger-input 1000` 临时把
+BQ25601 输入限流设为 1 A，`charger-input 500` 恢复默认值。成功回复包含
+寄存器回读的 `verified` 和 `input_ma`。该操作直接设置充电芯片，供电源
+需能提供所选电流；USB 描述符和电池充电电流目标由各自的配置决定。
+BMC 在重启、轮询到输入无效或充电完成后使用 500 mA 配置。
+
 Web 控制台现已接入充电状态、节能和广播设置。`power-status` 增加
 `bat_valid`、`bat_mv`（原始毫伏）、`bat_filt_mv`（滤波毫伏）、`bat_soc`
-（电压估算百分比）、`bat_age_ms`（采样年龄，未采样为 -1）。无效、超范围或
+（估算百分比）、`bat_age_ms`（采样年龄，未采样为 -1）。无效、超范围或
 满 6 秒的样本令 `bat_valid=0` 并清零电压/电量；客户端必须先检查有效位。
 电池采样与 APP SPI 查询使用相同快照，不额外采 ADC 或推进滤波器。
 BQ25601 只能回报 TS 温度档位和芯片热调节，无法读取实际电流或摄氏温度。
+
+Linux 在 SPI GET 请求的 `request[4]` 传入背光 PWM 加 1（1～256）。纯电池放电时，[电量估算](main/bat_gauge.c)按[负载模型](main/bat_load.c)估算电流并累计耗电，用 3 档和 9 档之间的插值电压曲线缓慢校正。亮度未知、APP 复位或上报满 6 秒后使用平均曲线。放电目标在 8% 以上时，同方向偏差持续 20 秒才变化 1 个百分点。8% 及以下直接使用统一低电量曲线。外电切换时重置电压滤波，拔线后一分钟内抑制电量回升，充电时只在芯片报告完成、供电有效且没有当前故障时显示 100%。
+
+`power-status` 的 `bat_est_ma` 是整机估算放电电流，0 表示不可用。`bat_load` 的位 0～6 依次代表 AP、STA、BLE 连接、擦身扫描、投屏传输、文件传输、APP 断电。`bat_adj_mv` 是学习后对估算曲线额外施加的毫伏修正，`bat_mv` 和 `bat_filt_mv` 仍是端电压。稳定的亮度或无线负载变化可用于学习，校准值仅跨深睡保留。
+
+`bat_tte_s` 按当前负载估算至 0% 的剩余秒数，低电量自动关机可能更早。SPI `reply[14]` 传秒数加 1，Linux 通过 `/sys/class/power_supply/epass-bmc/time_to_empty_now` 暴露秒数。无法估算时 BLE 返回 -1，SPI 返回 0，Linux 返回 ENODATA。
+
+BLE `power-status` 的 `bat_ttf_s` 为预计充满秒数。配套 APP 内核通过
+`/sys/class/power_supply/epass-bmc/time_to_full_now` 提供同一结果。
+500 mA 档或低于 3.70 V 时，先观察至少 15 分钟的
+电压进展再外推，收尾时间使用 1 A 档的估算参数。已充满返回 0；未充电、样本失效、
+升压过慢而无法外推、从恒压平台冷启动或预计时间耗尽仍未完成时，
+BLE 返回 -1，Linux 返回 ENODATA。切换输入档位后重新建立估算。
 
 首次升级优先在电量充足时使用纯电池供电进行 BLE OTA；确认新固件运行
 且配置回读正确后再接 USB。电量不足时先断开电池，USB 供电升级。
@@ -82,18 +116,19 @@ OTA 未完成、BMC 自身升级及救援状态不自动入睡。
 
 APP_CORE_DIS/MAINSYS_DIS 保持高电平切断 APP 电源（旧板 GPIO18/19，R0.4 GPIO4/5）；APP_RESET 保持有效，跨域 SPI/UART/IRQ
 置为无上下拉输入并 hold。深睡期间 BLE 不可连接。关机后按下电源键立即开始给
-APP 上电并提供 SPL，跳过 BMC 的调试等待。按不足 1 秒松手会切断 APP 电源并
-回到深睡。按满 1 秒后在 5 秒前松手，APP 继续启动。保持按压到 5 秒即进入
-ESP ROM 救援。纯电池供电时继续按住，QON 仍可按 BQ25601 自身的 8–12 秒阈值
-触发硬复位。关机后尚未入睡也使用相同的按键时长。
+APP 上电并提供 SPL，跳过 BMC 的调试等待。srgnboot 打开开机图背光后通过 SPI
+通知 BMC，此时松手即可继续启动。BMC 在松键消抖完成时仍未收到通知就切断
+APP 电源并回到深睡。如果 srgnboot 报告无法显示开机图，则按满 1 秒可以松手。
+保持按压到 5 秒即进入统一齿轮救援态。纯电池供电时继续按住，QON 仍可按 BQ25601
+自身的 8–12 秒阈值触发硬复位。关机后尚未入睡也使用这套判定。
 GPIO2 充电中断只唤醒最小 I²C/充电维护路径，不启动 APP 或无线。
 GPIO2 持续为低时仅保留按键唤醒，加 60 秒定时重查；恢复为高后重新启用中断。
 充电配置核验失败则保持 APP 断电并重试；新的按键开机请求仍可重新启动 BMC。
 
-bootloader 与应用共享 16 字节 custom RTC 区域：救援计数、休眠标记及反码、
-每次启动的能力标记。充电维护唤醒不增加 APP 未 READY 计数；真实开机重新
+bootloader 与应用共享 16 字节 custom RTC 区域：两层恢复计数（低 4 位记录 C3 自身早期崩溃，满 3 次由 bootloader 兜底进入 ESP ROM 下载；高 4 位记录 D1s 未达 `APP READY` 的连续启动失败，满 3 次由 BMC 应用进入统一齿轮救援态）、休眠标记及反码、
+每次启动的能力标记。充电维护唤醒不增加任何失败计数；真实开机重新
 生成 epoch 并等待 READY。bootloader 记录按键唤醒时间，BMC 应用在 APP 启动期间
-继续判定按键。未满 1 秒取消开机时，不累计启动失败次数。
+继续判定按键。因松键过早而取消开机时，不累计启动失败次数。
 `power-status` 增加 `sleep`、`sleep_error`、`wake`（唤醒原因位图）、
 `wake_pins` 和 `sleep_block`；它们是软件状态，不能替代电源波形和功耗测量。
 
@@ -115,21 +150,25 @@ python3 bootloader_components/bmc_rescue/tests/test_rescue.py
 检查跨域倒灌。比较电池侧原关机与深睡的稳态电流、唤醒峰值和平均电流。
 固件构建和主机测试不代表这些实测已经通过。
 
-## R0.5 有屏救援
+## srgncity 平台与设备型号
+
+启动平台固定为 `srgncity`，面板由平台决定。生产刷写时将完整机型字符串写入 BMC NVS 的 `bootinfo/model`。未写入或型号异常时使用 `ArkEPassNext`。允许 1 至 48 字节可打印 ASCII，首尾不能为空格。型号不会改变 BLE 设备标识、用户别名、绑定或软件兼容判断。
+
+Linux 可用 `epnbmc control 'bootinfo-set model=ArkEPassNext R0.6'` 修改该键。提交后会回读校验，重启 BMC 才会重新生成 bootinfo 与 eGON 校验和。型号可通过 BLE 的 HELLO、`device-info` 和 Linux 的 `/proc/device-tree/model` 核对。普通 OTA 保留 NVS。
+
+## srgncity 统一齿轮救援（有线 + 无线）
 
 Buildroot 先构建内置的 `uopbridge` 包，再将
 `images/uopbridge/d1s-recovery-spl.bin` 交给 BMC 嵌入。单独运行 `idf.py build` 时，
-默认从 `../buildroot-next/package/uopbridge/src` 构建同一份源码。也可用
+默认从 `../uopbridge` 构建同一份源码。也可用
 `-D EPASS_UOPBRIDGE_IMAGE=<文件>` 指定生成好的镜像，或用
 `-D EPASS_UOPBRIDGE_SOURCE=<目录>` 和 `-D EPASS_D1S_CROSS_COMPILE=<前缀>` 指定源码和工具链。
 
-救援程序从 ESP 加载到 D1s，显示 1bpp 齿轮并启动 USB 串口桥。USB 桥就绪后，
-D1s 的 PG11 拉低 `BMC_TO_APP_IRQ`，ESP GPIO10 确认低电平后进入 ROM 下载。
-握手只在齿轮救援阶段使用，UART 用于透明串口桥。显示初始化失败或就绪超时后，
-BMC 回退到原生 FEL。
-齿轮模式支持主机用 USB 控制请求复位 D1s 并切到原生 FEL，供 `epntool flash`
-在同一个 USB 端口刷写系统。进入齿轮救援时，BMC 将此前的默认 FEL 调试模式改回
-SPL 启动，以便写完固件后自动启动系统。
+进入统一齿轮救援态（关机/未就绪长按 5 秒、未完成 OTA、D1s 连续 3 次启动失败或 `rescue-bridge` 命令）时，BMC 通过 `BI01` 槽位向救援首级注入板级信息、BLE 标识与 `rescue_reason`/`boot_attempts`。D1s 绘制纯英文仿 BIOS 硬件/原因/恢复指引与黄色齿轮并枚举 `uopbridge` USB 桥，随后由 PG11 拉低 `BMC_TO_APP_IRQ`。此时 BMC 被动预置 `serve_fel = true`，保持 BLE 在线并广播 `RESCUE | PAIRABLE`。FEL 注入的桥也拉低该信号。BMC 在桥运行期间允许长按电源键 2 秒关机，BLE 配对短按和空闲关机计时沿用 BMC 齿轮救援状态。
+
+- **有线恢复**：`epntool flash` 通过齿轮桥 USB 控制请求将 D1s 复位切至原生 FEL 刷写系统；刷 ESP 时由 `uopbridge` 通过 `PE12`/`PE13` 按需拉入 ESP ROM 下载。显示初始化失败或 2.5 秒就绪超时时，BMC 回退让 D1s 进入原生 FEL，同时自身保持 BLE 救援在线。
+- **无线恢复**：已配对客户端直接 `RESUME` 连入运行 `ota-ble`/`ota-wifi` 或 `boot`；未配对客户端可发起 `MODE_RESCUE` 配对，用户在 15 秒内短按 1 次电源键确认后完成绑定。
+- **退出保护**：救援画面下再长按电源键 2 秒，或纯电池无活跃连接/维护活动满 10 分钟，BMC 切断 D1s 供电并进入 Deep Sleep。详细协议见 [docs/ble-pairing.md](docs/ble-pairing.md)。
 
 ## 构建与使用
 
@@ -144,6 +183,7 @@ R0.4 调试构建使用 `idf.py -B build-n0.4 build`，避免与旧构建产物�
 启用 ESP-IDF 6.0.2 环境，使用仓库内完整 `sdkconfig` 直接构建：
 
 ```sh
+make -C ../buildroot-next srgnboot
 idf.py build
 uv sync --project tools
 uv run --project tools python tools/bmc_ble.py scan
@@ -152,8 +192,26 @@ uv run --project tools python tools/bmc_ota.py --address <BLE地址> bmc build/e
 
 `tools/bmc-terminal` 提供交互终端；可用 `BMC_ADDRESS` 指定设备，否则自动发现。
 `web/index.html` 是离线控制台，`web/ota.html` 是升级页面，使用方法见
-[网页说明](web/README.md)。初次安装需 USB；SPL 由
-`tools/pack_spl.py` 打包到 ESP 的 `d1s_spl` 分区，`idf.py flash` 不自动安装它。
+[网页说明](web/README.md)。初次安装通过 USB 写入 ESP 应用和启动布局。
+应用内嵌 srgnboot 和齿轮救援首级，随 ESP 应用的 A/B 槽一起切换。独立
+构建可用 `-DEPASS_SRGNBOOT_IMAGE=/path/to/srgnboot.bin` 指定正常首级。
+
+### 可替换的启动 Logo
+
+Wi-Fi 会话的 Bearer token 也适用于 `/v1/boot-logo`。GET 查询当前选择，PUT
+以原始请求体上传一个 gzip 成员，DELETE 恢复 srgnboot 内置的 BIOS 启动画面。三种请求返回
+`source`、压缩字节数和 CRC32、组合 eGON 长度和 checksum，以及本版可用容量。
+压缩数据最多 65,536 字节；解压内容依次为 256 个小端 ARGB8888 调色板项
+和 480×480 个 C8 索引。BMC 在提交前遍历 DEFLATE 流核对实际展开长度；srgnboot
+解压时核对 gzip 校验、尺寸与调色板透明度，再将图居中放到面板上。
+
+ESP 的 `boot_logo` 区域位于 `0x320000..0x39ffff`，新设置先写另一个
+256 KiB 槽。BMC 校验 Flash 回读后最后提交带 CRC 的记录。旧布局中同一位置的
+`d1s_spl` 或空洞也可使用；IDF 会拒绝注册与其他分区重叠的空洞。
+
+设置时缓存组合 eGON 的长度、加和及所用固件标识。换版后，BMC 根据记录里的
+资产加和与新 srgnboot 头重新计算这两个数值。D1s BootROM 在 SPI0 上读取的
+前两个副本含已选 Logo，后六个保留裸首级，由其绘制 BIOS 启动画面。齿轮救援仍读取独立救援镜像。
 bootloader 和应用的 RTC 保留配置必须一致，见
 [恢复组件](bootloader_components/bmc_rescue/README.md)。
 
@@ -178,12 +236,13 @@ modem sleep；`balanced` 再允许 CPU 空闲降频。模式不写入 NVS，重�
 `modem`。`pm-status` 中 `cpu_mhz` 是处理查询当时的频率，不是空闲占比。
 每次切换后等稳定再用独立电池端仪表测量，固件配置本身不代表节电实测。
 
-无连接时默认采用 NimBLE 原始快广播间隔（当前配置为 30–60 ms）。
-`ble-adv fast` 恢复默认，`ble-adv slow` 尝试 250–500 ms 慢广播；均在下一次
-开始广播时应用，连接中设置后断开即可，不会停止 BLE host 或打断 OTA。
-`ble-adv-status` 报告实际已启动广播的间隔和下次间隔，单位为微秒；连接中
-`advertising=0`、`active_min_us=0`、`active_max_us=0`。该开关与 PM 档位独立，
-不写入 NVS。通过 HTTP 在正在广播时修改也仅设置下一次广播的间隔。
+无 BLE 连接时默认按热点状态调整可连接广播。开启热点后的前 30 秒使用 30–60 ms，
+随后切到 250–500 ms；热点期间已有 BLE 连接断开时，重新提供 30 秒快广播以便重连。
+热点关闭后持续使用 30–60 ms。
+`ble-adv fast` 和 `ble-adv slow` 分别锁定快、慢间隔，下一次开始广播时生效，
+跨热点启停保留。`ble-adv auto` 恢复自动调整，重启后也进入自动模式。
+`ble-adv-status` 的 `policy` 表示自动或手动，`mode` 表示目标间隔。
+实际和目标间隔均以微秒报告，连接期间实际广播间隔为零。
 
 ## 测试
 

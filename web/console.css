@@ -12,4 +12,20 @@ body[data-connected="false"] .metric strong{opacity:.55}
 .charger-details{border-top:1px solid var(--line)}.charger-details summary{padding:12px 16px;cursor:pointer;color:var(--accent);font-size:11px}.setting-controls{display:flex;gap:8px;margin-top:16px}.setting-controls select{min-width:0;flex:1;border:1px solid var(--line);border-radius:3px;background:#111b1e;color:var(--text);font:inherit;padding:7px}.setting-controls select:disabled{opacity:.4}.setting-controls select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .runtime-panel,.diagnostics{border:1px solid var(--line);background:#182123;margin:16px 0 20px}.panel-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 16px;border-bottom:1px solid var(--line)}.panel-heading .section-number{margin:0 0 6px}.panel-heading>.muted{font-size:11px}.runtime-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr))}.runtime-grid .metric:last-child{border-right:0}.runtime-grid strong{font-size:15px}.panel-note{font-size:11px;color:var(--muted);line-height:1.8;margin:12px 16px}.diagnostics summary,.trace-output summary{padding:13px 16px;cursor:pointer;color:var(--accent)}.diagnostic-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line)}.diagnostic-grid>div{padding:16px;min-width:0;border-right:1px solid var(--line)}.diagnostic-grid>div:last-child{border-right:0}.diagnostic-grid dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;font-size:11px}.diagnostic-grid dt{color:var(--muted)}.diagnostic-grid dd{margin:0;text-align:right;font-family:var(--mono);overflow-wrap:anywhere}.diagnostic-grid .panel-note{margin:12px 0 0}.trace-section>button{margin-top:12px;width:100%;font-size:11px}.trace-output{border:1px solid var(--line);margin-top:17px}.trace-output summary span{font-size:11px;color:var(--muted);margin-left:12px}.trace-output pre{font:11px/1.8 var(--mono);max-height:280px;overflow:auto;margin:12px 16px;white-space:pre-wrap;overflow-wrap:anywhere}body[data-connected="false"] .diagnostic-grid dd{opacity:.55}
 @media(max-width:1150px){.runtime-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.runtime-grid .metric{border-bottom:1px solid var(--line)}}
+.sp-canvas-wrap{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-top:8px}
+#spCanvas{width:160px;height:160px;image-rendering:pixelated;outline:1px solid var(--line);background:#080810;cursor:crosshair;touch-action:none}
+.sp-tools{display:flex;flex-direction:column;gap:8px;flex:1;min-width:130px}
+.sp-palette{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.sp-swatch{display:flex;align-items:center;gap:4px}
+.sp-swatch .sp-pick{flex:1;padding:4px 6px;font-size:11px}
+.sp-swatch .sp-pick.active{border-color:var(--accent,#77d5c3);color:var(--accent,#77d5c3)}
+.sp-swatch input[type=color]{width:26px;height:26px;padding:0;border:1px solid var(--line);background:none;cursor:pointer}
+.sp-presets{display:grid;grid-template-columns:repeat(auto-fit,minmax(max(80px,22%),1fr));gap:5px;margin-top:12px}
+.sp-presets button{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:12px;padding:6px 2px}
+.sp-presets canvas{image-rendering:pixelated}
+.sp-import-btn{font-size:11px;padding:4px 8px;display:inline-block;border:1px solid var(--line);border-radius:4px;text-align:center;cursor:pointer}
+#spNotice strong{color:#ff7777}
+.sp-form{display:flex;flex-direction:column;gap:8px;margin-top:6px}
+.sp-form label{display:flex;justify-content:space-between;font-size:12px}
+.sp-form input,.sp-form textarea{width:100%;box-sizing:border-box;background:#0c151d;color:inherit;border:1px solid var(--line);border-radius:4px;padding:6px 8px;font:inherit}
 @media(max-width:640px){.runtime-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.runtime-grid strong{font-size:13px}.panel-heading{align-items:flex-start;flex-direction:column}.diagnostic-grid{grid-template-columns:1fr}.diagnostic-grid>div{border-right:0;border-bottom:1px solid var(--line)}.trace-section{flex-wrap:wrap}.trace-section>button{width:auto;margin:0}.trace-section .rail-note{flex-basis:100%}}

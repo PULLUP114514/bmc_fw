@@ -15,7 +15,7 @@
       <div class="connection"><span id="connectionState" class="connection-state">未连接</span><button id="connectBtn" class="primary">连接蓝牙设备 <span aria-hidden="true">↗</span></button><button id="disconnectBtn" data-connected disabled>断开</button></div>
     </header>
 
-    <div class="device-strip"><div><span class="micro-label">DEVICE</span><strong id="deviceName">等待 EPASS-BMC</strong><span id="deviceId" class="muted">—</span></div><span class="transport-label">WEB BLUETOOTH <i aria-hidden="true"></i> LOCAL SESSION</span></div>
+    <div class="device-strip"><div><span class="micro-label">DEVICE</span><strong id="deviceName">等待 ePass</strong><span id="deviceId" class="muted">—</span><button id="renameDeviceBtn" type="button" data-connected disabled>改名</button><button id="forgetBondBtn" type="button" data-connected disabled>忘记绑定</button></div><span class="transport-label">WEB BLUETOOTH <i aria-hidden="true"></i> LOCAL SESSION</span></div>
     <p id="capabilityNotice" class="notice warning" hidden></p>
     <div id="notice" class="notice" role="status" aria-live="polite">连接 EPASS-BMC，查看启动日志并访问 APP 终端。</div>
 
@@ -36,17 +36,19 @@
       <div class="runtime-grid">
         <div class="metric"><span>电池电压</span><strong id="batteryVoltageValue">—</strong></div>
         <div class="metric"><span>估算电量</span><strong id="batterySocValue">—</strong></div>
+        <div class="metric"><span>预计续航</span><strong id="runtimeValue">—</strong></div>
+        <div class="metric"><span>预计充满时间</span><strong id="chargeEtaValue">—</strong></div>
         <div class="metric"><span>充电阶段</span><strong id="chargeStateValue">—</strong></div>
         <div class="metric"><span>充电电流设定</span><strong id="chargeCurrentValue">—</strong></div>
         <div class="metric"><span>TS 温度状态</span><strong id="ntcValue">—</strong></div>
         <div class="metric"><span>输入电源</span><strong id="chargerInputValue">—</strong></div>
       </div>
       <p class="panel-note" id="batterySupport">电池电压与电量等待设备查询。</p>
-      <p class="panel-note">BQ25601 不提供实际充电电流和摄氏温度读数；电流为寄存器设定值。TS 仅反映温度检测引脚状态，需硬件接入电池热敏电阻才能代表电池温度。</p>
+      <p class="panel-note">预计续航按当前负载估算至 0%，低电量自动关机可能更早。充电电流为设定值。TS 仅反映温度检测引脚状态，需接入电池热敏电阻才能代表电池温度。</p>
       <details class="charger-details"><summary>充电配置与故障</summary><div class="diagnostic-grid">
         <div><h2>配置回读</h2><dl><dt>配置核验 / 充电使能</dt><dd id="chargerVerifiedValue">—</dd><dt>输入限流设定</dt><dd id="inputLimitValue">—</dd><dt>充电电压设定</dt><dd id="chargeVoltageValue">—</dd><dt>预充 / 终止电流设定</dt><dd id="chargeThresholdValue">—</dd></dl></div>
         <div><h2>保护状态</h2><dl><dt>输入电源有效</dt><dd id="powerGoodValue">—</dd><dt>芯片热调节</dt><dd id="thermalValue">—</dd><dt>当前故障</dt><dd id="chargerFaultValue">—</dd><dt>首次读取故障</dt><dd id="chargerLatchedValue">—</dd></dl></div>
-        <div><h2>电池采样</h2><dl><dt>原始电压</dt><dd id="batteryRawValue">—</dd><dt>采样距今</dt><dd id="batteryAgeValue">—</dd></dl><p class="panel-note">电量由电压估算，非库仑计读数。无效或超过 6 秒的样本不显示电压和电量；充电使能不代表实际正在充电。</p></div>
+        <div><h2>电池采样</h2><dl><dt>原始电压</dt><dd id="batteryRawValue">—</dd><dt>采样距今</dt><dd id="batteryAgeValue">—</dd><dt>估算放电电流</dt><dd id="estimatedMaValue">—</dd></dl><p class="panel-note">放电电流由背光和活动负载估算。BQ25601 无法测量电流。样本无效或满 6 秒时隐藏电池读数。</p></div>
       </div></details>
     </section>
 
@@ -67,8 +69,66 @@
       <summary>节能 / BLE 广播 / 关机休眠</summary>
       <div class="diagnostic-grid">
         <div><h2>BMC 节能模式</h2><p id="pmSupport" class="muted">等待设备查询</p><dl><dt>当前模式</dt><dd id="pmModeValue">—</dd><dt>CPU / APB 频率</dt><dd id="pmClockValue">—</dd><dt>CPU 范围</dt><dd id="pmRangeValue">—</dd><dt>蓝牙节能 / 浅睡眠</dt><dd id="pmSleepValue">—</dd><dt>启动频率锁 / 错误</dt><dd id="pmLockValue">—</dd></dl><div class="setting-controls"><label class="sr-only" for="pmMode">节能模式</label><select id="pmMode" data-capability="pm" disabled><option value="modem">无线节能 · 160 MHz</option><option value="balanced">均衡 · 80–160 MHz</option><option value="performance">性能 · 160 MHz</option></select><button id="applyPmBtn" data-capability="pm" disabled>应用</button></div><p class="panel-note">仅本次运行有效。均衡模式允许 CPU 降频；SPI 所需 APB 时钟保持锁定。</p></div>
-        <div><h2>BLE 广播</h2><p id="advSupport" class="muted">等待设备查询</p><dl><dt>已选模式</dt><dd id="advModeValue">—</dd><dt>当前广播</dt><dd id="advActiveValue">—</dd><dt>下次广播间隔</dt><dd id="advNextValue">—</dd><dt>待应用</dt><dd id="advPendingValue">—</dd></dl><div class="setting-controls"><label class="sr-only" for="advMode">广播速度</label><select id="advMode" data-capability="adv" disabled><option value="slow">慢速 · 250–500 ms</option><option value="fast">快速 · 30–60 ms</option></select><button id="applyAdvBtn" data-capability="adv" disabled>应用</button></div><p class="panel-note">下次开始广播时生效，不改变当前连接速率；重启后恢复默认。</p></div>
+        <div><h2>BLE 广播</h2><p id="advSupport" class="muted">等待设备查询</p><dl><dt>已选模式</dt><dd id="advModeValue">—</dd><dt>当前广播</dt><dd id="advActiveValue">—</dd><dt>下次广播间隔</dt><dd id="advNextValue">—</dd><dt>待应用</dt><dd id="advPendingValue">—</dd></dl><div class="setting-controls"><label class="sr-only" for="advMode">广播模式</label><select id="advMode" data-capability="adv" disabled><option value="auto">自动 · 跟随热点</option><option value="fast">快速 · 30–60 ms</option><option value="slow">慢速 · 250–500 ms</option></select><button id="applyAdvBtn" data-capability="adv" disabled>应用</button></div><p class="panel-note">自动模式在热点开启时采用慢速广播，关闭后恢复快速。手动模式在下次广播时生效，重启后恢复自动。</p></div>
         <div><h2>关机休眠</h2><dl><dt>阶段</dt><dd id="sleepPhaseValue">—</dd><dt>暂未入睡原因</dt><dd id="sleepBlockValue">—</dd><dt>最近错误</dt><dd id="sleepErrorValue">—</dd><dt>唤醒原因位图 / 引脚位图</dt><dd id="wakeValue">—</dd></dl><p class="panel-note">充电中断可仅唤醒充电维护。深睡期间网页无法查询，断开后保留历史快照。</p></div>
+      </div>
+    </details>
+
+    <details class="diagnostics" id="streetpassDetails">
+      <summary>擦身通信 · 32×32 四色像素名片工坊（纯离线）</summary>
+      <div class="diagnostic-grid">
+        <div>
+          <h2>状态与广播策略</h2>
+          <button id="spEnableBtn" type="button" role="switch" aria-checked="false" disabled>擦身总开关 · 未读取</button>
+          <dl>
+            <dt>广播策略</dt><dd id="spModeValue">—</dd>
+            <dt>本机名片 / 射频档位</dt><dd id="spStateValue">—</dd>
+            <dt>匿名去重 ID</dt><dd id="spPeerIdValue">—</dd>
+            <dt>BMC 待收名片</dt><dd id="spUnreadValue">—</dd>
+          </dl>
+          <div class="setting-controls">
+            <label class="sr-only" for="spModeSelect">擦身模式</label>
+            <select id="spModeSelect" data-connected disabled>
+              <option value="auto">漫展高频 + 关机揣包 24h</option>
+              <option value="awake">仅开机漫展（关机直睡）</option>
+            </select>
+            <button id="spApplyModeBtn" type="button" data-connected disabled>切换模式</button>
+          </div>
+          <div class="setting-controls" style="margin-top:8px">
+            <button id="spLoadBtn" type="button" data-connected disabled>从设备读取</button>
+            <button id="spNewIdBtn" type="button">随机新匿名 ID</button>
+          </div>
+          <p class="panel-note">纯端到端本地 BLE 5.0 扩展广播（2M PHY，480B 两包封顶），不经过任何云端服务器。</p>
+        </div>
+
+        <div>
+          <h2>32×32 四色像素徽章</h2>
+          <div class="sp-canvas-wrap">
+            <canvas id="spCanvas" width="32" height="32" aria-label="32x32 四色像素画板"></canvas>
+            <div class="sp-tools">
+              <div class="sp-palette" id="spPalette" role="radiogroup" aria-label="四色调色板">
+                <div class="sp-swatch" data-idx="0"><button type="button" class="sp-pick" data-pen="0">底色</button><input type="color" data-color="0" aria-label="颜色 0"></div>
+                <div class="sp-swatch" data-idx="1"><button type="button" class="sp-pick" data-pen="1">主色</button><input type="color" data-color="1" aria-label="颜色 1"></div>
+                <div class="sp-swatch" data-idx="2"><button type="button" class="sp-pick active" data-pen="2">亮色</button><input type="color" data-color="2" aria-label="颜色 2"></div>
+                <div class="sp-swatch" data-idx="3"><button type="button" class="sp-pick" data-pen="3">高光</button><input type="color" data-color="3" aria-label="颜色 3"></div>
+              </div>
+              <label class="sp-import-btn">导入本地图片抖动<input id="spImageInput" type="file" accept="image/*" hidden></label>
+            </div>
+          </div>
+          <div class="sp-presets" id="spPresets" role="group" aria-label="预设徽章"></div>
+        </div>
+
+        <div>
+          <h2>博士名片与写入</h2>
+          <div class="sp-form">
+            <label for="spNameInput">昵称 <span id="spNameCount" class="muted">0 / 48 B</span></label>
+            <input id="spNameInput" type="text" maxlength="48" value="罗德岛博士" placeholder="最多 16 个汉字（48 字节 UTF-8）">
+            <label for="spBioInput">自定义签名 / 扩列信息 <span id="spBioCount" class="muted">0 / 153 B</span></label>
+            <textarea id="spBioInput" rows="3" maxlength="153" placeholder="最多 51 个汉字（153 字节 UTF-8），如区服 ID、扩列宣言等">罗德岛通行认证 · 擦身扩列中</textarea>
+            <p class="panel-note" id="spSizePreview">打包预算：计算中…</p>
+            <button id="spCommitBtn" class="primary" type="button" data-connected disabled>写入挂牌擦身名片 ↗</button>
+          </div>
+        </div>
       </div>
     </details>
 
@@ -113,9 +173,22 @@
     <details class="help"><summary>连接帮助与操作说明 <span aria-hidden="true">＋</span></summary><div><p>使用支持 Web Bluetooth 的 Chrome / Edge，并从 localhost 或 HTTPS 打开本页。Linux 上可能需要启用 <code>chrome://flags/#enable-experimental-web-platform-features</code>，重启浏览器后再连接。</p><p>每次只允许一个 BLE 客户端连接。若连接失败，请先断开手机或其他调试工具。日志“回放”读取设备侧已有缓存；“保存”导出当前页面收到的日志。</p><p>APP 终端通过 BMC 转发 UART 输入。D1s 处于复位或 FEL 状态时不会提供 Linux shell。“进入 FEL”控制启动路径，不会自动给空 NAND 写入固件。</p><p>C3 下载和救援操作会改变设备状态。网页只通过 BLE 请求切换模式，无法执行 xfel、加载 uopbridge 或调用 esptool；后续操作请使用电脑终端。</p></div></details>
   </main>
 
+  <dialog id="spNotice" aria-labelledby="spNoticeTitle">
+    <h2 id="spNoticeTitle">开启擦身通信？</h2>
+    <p>擦身通信采用去中心化设计，名片由设备间直接交换，<strong>内容未经审核。</strong>请文明用语，让每一次擦身而过，都能传递一份善意。</p>
+    <p><strong>匿名不代表无法被追踪。</strong>包括本产品在内的同类设备，均可能成为随身的定位信标。若有人建立蓝牙接收网络，就有可能追踪你的行程。</p>
+    <p>名片通过蓝牙公开广播，任何人都可能接收并保存，<strong>且无法撤回。</strong>请勿填写个人敏感信息。</p>
+    <p>默认模式下，关机后仍可能持续收发名片，<strong>最长 24 小时。</strong></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" autofocus>暂不开启</button>
+      <button value="confirm" class="primary">我已知晓，开启</button>
+    </form>
+  </dialog>
   <dialog id="recoveryDialog" aria-labelledby="recoveryTitle" aria-describedby="recoveryText"><div class="dialog-kicker">RECOVERY / MODE SWITCH</div><h2 id="recoveryTitle">切换下载模式</h2><p id="recoveryText"></p><div class="recovery-command-heading"><span>电脑终端接续命令</span><button id="copyRecoveryBtn" type="button">复制命令</button></div><pre><code id="recoveryCommand"></code></pre><p class="dialog-note">确认后网页向 C3 发送模式切换命令。BLE 可能断开；请在电脑终端执行后续命令。</p><div class="dialog-actions"><button id="recoveryCancel" type="button">取消</button><button id="recoveryConfirm" class="recovery" type="button">确认切换</button></div></dialog>
   <!-- XTERM_JS -->
   <!-- FIT_JS -->
+  <!-- BLE_SEC_JS -->
+  <!-- BADGES_JS -->
   <!-- APP_JS -->
 </body>
 </html>

@@ -6,17 +6,23 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import struct
+import zlib
 from urllib.parse import urlsplit
 
 MAGIC = 0x31534645
 HEADER = struct.Struct('<IHHIIQII')
 FRAME_SIZE = 1948
 DATA_SIZE = FRAME_SIZE - HEADER.size
+MAX_BURST_FRAME = 12288
 STAT, READ, WRITE, LIST, MKDIR, REMOVE, RENAME, TRUNCATE, DEVINFO, RELOAD_ASSETS = range(1, 11)
 
 
 class _Connection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     def request(self, method, url, body=None, headers=None, *, encode_chunked=False):
         self._packet_parts = []
         try:
@@ -38,26 +44,29 @@ class Client:
         parsed = urlsplit(url)
         if parsed.scheme != 'http' or not parsed.hostname or parsed.path not in ('', '/'):
             raise ValueError('URL 应为 http://设备IP[:端口]')
-        self.connection = _Connection(parsed.hostname, parsed.port, timeout=15)
+        self.connection = _Connection(parsed.hostname, parsed.port, timeout=30)
         self.token = token
         self.sequence = secrets.randbelow(0xfffffffe) + 1
+        self._burst_size = None
 
     def close(self):
         self.connection.close()
 
-    def _packet(self, op, path, offset=0, count=0, data=b''):
+    def _packet(self, op, path, offset=0, count=0, data=b'', *, frame_size=FRAME_SIZE):
         path = os.fsencode(path)
-        if not path or b'\0' in path or len(path) + len(data) > DATA_SIZE:
+        if (not path or b'\0' in path or len(path) > DATA_SIZE
+                or HEADER.size + len(path) + len(data) > frame_size
+                or (op == READ and not 0 < count <= frame_size - HEADER.size)):
             raise ValueError('路径或数据超出单帧容量')
         self.sequence = self.sequence % 0xffffffff + 1
         return HEADER.pack(MAGIC, 1, op, self.sequence, 0, offset, count, len(path)) + path + data
 
     def _request(self, endpoint, packet, limit):
         try:
-            self.connection.request('POST', endpoint, packet, {
-                'Authorization': 'Bearer ' + self.token,
-                'Content-Type': 'application/octet-stream',
-            })
+            headers = {'Authorization': 'Bearer ' + self.token}
+            if packet is not None:
+                headers['Content-Type'] = 'application/octet-stream'
+            self.connection.request('GET' if packet is None else 'POST', endpoint, packet, headers)
             response = self.connection.getresponse()
             body = response.read(limit + 1)
         except (OSError, http.client.HTTPException) as error:
@@ -71,10 +80,27 @@ class Client:
             raise RuntimeError('文件回复超过容量')
         return body
 
-    def _decode(self, packet, body):
+    def benchmark(self, data):
+        if not 1 <= len(data) <= 256 * 1024:
+            raise ValueError('直收样本长度应为 1..262144 字节')
+        reply = json.loads(self._request('/v1/benchmark', data, 128))
+        if reply != {'bytes': len(data), 'crc32': zlib.crc32(data)}:
+            raise RuntimeError('C3 直收长度或 CRC32 不匹配')
+
+    @property
+    def burst_size(self):
+        if self._burst_size is None:
+            capabilities = json.loads(self._request('/v1/capabilities', None, 4096))
+            size = capabilities.get('files_burst_size') if isinstance(capabilities, dict) else None
+            if type(size) is not int or not FRAME_SIZE <= size <= 0xffff:
+                raise ValueError('设备公布的文件批量帧长度无效')
+            self._burst_size = min(size, MAX_BURST_FRAME)
+        return self._burst_size
+
+    def _decode(self, packet, body, frame_size=FRAME_SIZE):
         _, _, op, request_id, _, offset, count, path_length = HEADER.unpack_from(packet)
         path = packet[HEADER.size:HEADER.size + path_length]
-        if not HEADER.size <= len(body) <= FRAME_SIZE:
+        if not HEADER.size <= len(body) <= frame_size:
             raise RuntimeError('文件回复长度错误')
         magic, version, operation, sequence, error, next_offset, amount, path_size = HEADER.unpack_from(body)
         if (magic, version, operation, sequence, path_size) != (MAGIC, 1, op, request_id, 0):
@@ -101,12 +127,15 @@ class Client:
             raise ValueError('每批需要 1..16 个请求')
         if requests[0][0] not in (READ, WRITE) or any(r[0] != requests[0][0] for r in requests):
             raise ValueError('每批只接受同一种 read 或 write 操作')
-        packets = [self._packet(*request) for request in requests]
+        burst_size = self.burst_size
+        packets = [self._packet(*request, frame_size=burst_size) for request in requests]
+        read = requests[0][0] == READ
+        frame_size = burst_size if read and any(r[3] > DATA_SIZE for r in requests) else FRAME_SIZE
         body = struct.pack('<' + 'H' * (len(packets) + 1), len(packets),
                            *(len(packet) for packet in packets)) + b''.join(packets)
-        if requests[0][0] == READ and len(body) > 4096:
+        if read and len(body) > 4096:
             raise ValueError('读取请求头超过 4096 字节')
-        body = self._request('/v1/files/batch', body, 16 * (FRAME_SIZE + 2))
+        body = self._request('/v1/files/batch', body, len(packets) * ((frame_size if read else HEADER.size) + 2))
         results, position = [], 0
         try:
             for packet in packets:
@@ -116,9 +145,9 @@ class Client:
                 position += 2
                 if not length:
                     raise RuntimeError('批量操作结果可能未知，未自动重试')
-                if length > FRAME_SIZE or length > len(body) - position:
+                if length > frame_size or length > len(body) - position:
                     raise RuntimeError('批量回复长度错误')
-                results.append(self._decode(packet, body[position:position + length]))
+                results.append(self._decode(packet, body[position:position + length], frame_size))
                 position += length
             if position != len(body):
                 raise RuntimeError('批量回复包含额外记录')
@@ -155,10 +184,13 @@ class Client:
             offset = next_offset
 
     def put(self, local, remote):
-        chunk_size = DATA_SIZE - len(os.fsencode(remote))
-        if chunk_size <= 0:
+        path_length = len(os.fsencode(remote))
+        if path_length > DATA_SIZE:
             raise ValueError('路径过长，无法写入数据')
         with open(local, 'rb') as source:
+            chunk_size = self.burst_size - HEADER.size - path_length
+            if chunk_size <= 0:
+                raise ValueError('路径过长，无法写入数据')
             self.call(TRUNCATE, remote, 0)
             offset = 0
             while True:
@@ -177,12 +209,14 @@ class Client:
 
     def get(self, remote, local):
         offset, size = 0, self.stat(remote)['size']
-        batch_size = min(16, 4094 // (HEADER.size + 2 + len(os.fsencode(remote))))
+        chunk_size = self.burst_size - HEADER.size
+        request_size = HEADER.size + len(os.fsencode(remote))
+        batch_size = min(16, 4094 // (request_size + 2))
         with open(local, 'wb') as target:
             while offset < size:
                 requests, position = [], offset
                 for _ in range(batch_size):
-                    count = min(DATA_SIZE, size - position)
+                    count = min(chunk_size, size - position)
                     if not count:
                         break
                     requests.append((READ, remote, position, count))

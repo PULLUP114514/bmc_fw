@@ -10,6 +10,8 @@ def build():
         '<!-- APP_CSS -->': ('style', 'console.css'),
         '<!-- XTERM_JS -->': ('script', 'vendor/xterm.js'),
         '<!-- FIT_JS -->': ('script', 'vendor/addon-fit.js'),
+        '<!-- BLE_SEC_JS -->': ('script', 'ble_sec.js'),
+        '<!-- BADGES_JS -->': ('script', 'streetpass_badges.js'),
         '<!-- APP_JS -->': ('script', 'console.js'),
     }
     for marker, (tag, path) in assets.items():

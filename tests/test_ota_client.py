@@ -24,14 +24,10 @@ class ProtocolTests(unittest.TestCase):
                 ota.validate_image(data, 7)
         self.assertEqual(ota.status(struct.pack('<8I', ota.MAGIC, 1, 1, 288, 288, 4, 0, 3))['stage'], 3)
 
-    def test_touch_boundaries(self):
-        self.assertEqual(ota.TARGETS['touch'], 6)
-        for size in (4, 63488):
-            packets = list(ota.image_frames(bytes(size), 6, 42))
-            self.assertEqual(struct.unpack_from('<II', packets[0], 32), (size, 6))
-        for size in (0, 1, 3, 5, 63487, 63489, 63492):
-            with self.assertRaises(ValueError):
-                list(ota.image_frames(bytes(size), 6, 42))
+    def test_removed_touch_target(self):
+        self.assertNotIn("touch", ota.TARGETS)
+        with self.assertRaises(ValueError):
+            list(ota.image_frames(bytes(4),6,42))
 
     def test_frame_stream_and_fragment_reassembly(self):
         data = bytes(range(256)) * 20
@@ -89,20 +85,23 @@ class FakeClient:
 
 
 class UploadTests(unittest.IsolatedAsyncioTestCase):
-    async def test_touch_end_requires_full_durability(self):
+    async def test_opensbi_end_requires_full_durability(self):
         for cls in (ota.Uploader, ota.HttpUploader):
             for durable in (0, 4):
                 uploader = object.__new__(cls)
                 uploader.progress = lambda _: None
+                async def limit(target):
+                    return 16
+                uploader.image_batch_limit = limit
                 async def send(packet):
                     return {'durable': durable}
                 uploader.send = send
                 uploader.send_batch = lambda packets: send(packets[-1])
                 if durable:
-                    await uploader.upload(b'CH32', 6)
+                    await uploader.upload(b'SBI!', 3)
                 else:
                     with self.assertRaisesRegex(RuntimeError, '持久化'):
-                        await uploader.upload(b'CH32', 6)
+                        await uploader.upload(b'SBI!', 3)
 
     async def test_complete_and_duplicate_ack(self):
         client = FakeClient()
@@ -144,7 +143,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
 
 class TransactionTests(unittest.IsolatedAsyncioTestCase):
     async def test_bmc_mixed_transaction_order_and_failure(self):
-        for targets in ((7,), (1, 6, 7)):
+        for targets in ((7,), (1, 3, 7)):
             for fail_target in (None, *targets, 4 if len(targets) > 1 else 7, 'ota-finish'):
                 events = []
                 class Updater:
@@ -169,7 +168,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     await operation
                     expected = ['ota-bmc', ('stage', 3), ('image', 7)]
                     if len(targets) > 1:
-                        expected += ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 6)]
+                        expected += ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 3)]
                     self.assertEqual(events, expected + ['ota-finish', 'ota-reboot'])
 
     async def test_bmc_only_needs_no_fit_and_invalid_other_image_prevents_upload(self):
@@ -185,11 +184,11 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(transaction.call_args.args[2])
                 transaction.reset_mock()
                 args.extra_images = [f'touch={touch}']
-                with self.assertRaisesRegex(ValueError, '4 字节'):
+                with self.assertRaisesRegex(ValueError, '--image'):
                     await ota.run(args)
                 transaction.assert_not_called()
 
-    async def test_touch_only_transaction_success_and_failure(self):
+    async def test_opensbi_only_transaction_success_and_failure(self):
         for fail in (False, True):
             events = []
             class Updater:
@@ -199,16 +198,16 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     events.append(('stage', stage))
                 async def upload(self, data, target):
                     events.append(('image', target))
-                    if target == 6 and fail:
-                        raise RuntimeError('CH32 readback failed')
+                    if target == 3 and fail:
+                        raise RuntimeError('OpenSBI readback failed')
             args = types.SimpleNamespace(boot=False)
             if fail:
-                with self.assertRaisesRegex(RuntimeError, 'CH32'):
-                    await ota.update_transaction(Updater(), args, b'fit', [(b'CH32', 6)])
+                with self.assertRaisesRegex(RuntimeError, 'OpenSBI'):
+                    await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
                 self.assertNotIn('ota-finish', events)
             else:
-                await ota.update_transaction(Updater(), args, b'fit', [(b'CH32', 6)])
-                self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 6), 'ota-finish'])
+                await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
+                self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 3), 'ota-finish'])
 
     async def test_mtu_checked_before_ota_control(self):
         for negotiated, succeeds in ((23, False), (247, True)):
@@ -238,7 +237,10 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 fit = Path(directory) / 'fit'
                 fit.write_bytes(b'fit')
                 args = types.SimpleNamespace(uboot_fit=fit, address='fake', timeout=1, att_payload=244)
-                with patch.object(ota, 'load_images', return_value=[(b'test', 5)]), patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}):
+                passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
+                with patch.object(ota, 'load_images', return_value=[(b'test', 5)]), \
+                        patch.object(ota, '_load_ble_session', return_value=passthrough), \
+                        patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}):
                     with self.assertRaisesRegex(RuntimeError if succeeds else ValueError, 'reached control' if succeeds else '尚未开始 OTA'):
                         await ota.run(args)
                 self.assertEqual(events, ['mtu', 'ota'] if succeeds else ['mtu'])
@@ -277,7 +279,9 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             fit = Path(directory) / 'u-boot.img'
             fit.write_bytes(b'fit')
             args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, uboot_fit=fit, address='fake', timeout=1, att_payload=20)
-            with patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}), patch.object(ota, 'Uploader', Updater):
+            passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
+            with patch.object(ota, '_load_ble_session', return_value=passthrough), \
+                    patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}), patch.object(ota, 'Uploader', Updater):
                 await ota.run(args)
             self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 2), 'ota-finish', 'boot'])
             rootfs.write_bytes(b'not aligned')
@@ -350,24 +354,49 @@ const elements=new Map(), el=id=>{if(!elements.has(id))elements.set(id,{value:''
 const bytesFile=data=>({size:data.length,arrayBuffer:async()=>Uint8Array.from(data).buffer});
 el('target').value='1';el('ubootFit').files=[bytesFile(Buffer.from('fit'))];el('file').files=[bytesFile(Buffer.from('boot'))];
 el('extraRootfs').files=[bytesFile(Buffer.alloc(128*1024))];
+const wc=crypto.webcrypto, enc=new TextEncoder(), dec=new TextDecoder();
+const cat=(...a)=>{const o=new Uint8Array(a.reduce((s,x)=>s+x.length,0));let p=0;for(const x of a){o.set(x,p);p+=x.length;}return o;};
+const le32=n=>{const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,n>>>0,true);return b;};
+const hmac256=async(k,m)=>new Uint8Array(await wc.subtle.sign('HMAC',await wc.subtle.importKey('raw',k,{name:'HMAC',hash:'SHA-256'},false,['sign']),m));
+const hkdf256=async(salt,ikm,info,len)=>{const prk=await hmac256(salt,ikm);const out=[];let prev=new Uint8Array(0),tot=0,c=1;while(tot<len){prev=await hmac256(prk,cat(prev,info,new Uint8Array([c++])));out.push(prev);tot+=prev.length;}return cat(...out).subarray(0,len);};
+const devMac=Uint8Array.from([2,0,0,0,0x12,0x34]), bondId=Uint8Array.from([1,2,3,4,5,6,7,8]);
+let authListeners=[], authReply=enc.encode(JSON.stringify({v:1,id:'020000001234',model:'ePass NEXT',name:'',pairable:true,rescue:true,app_ready:false}));
+let srvSalt=null, srvC2s=null, srvS2c=null, hs={}, c2sSeq={4:0,6:0}, s2cSeq={4:0,7:0}, ctrlSealed=null;
+const sealS2c=async(id,pt)=>{const q=++s2cSeq[id], s=le32(q), iv=cat(new Uint8Array([1,id,0,0]),srvSalt,s), aad=cat(new Uint8Array([1,id]),s);const ct=new Uint8Array(await wc.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},srvS2c,pt));return cat(s,ct);};
+const openC2s=async(id,raw)=>{const p=new Uint8Array(raw.buffer||raw,raw.byteOffset||0,raw.byteLength), q=new DataView(p.buffer,p.byteOffset,4).getUint32(0,true);assert.equal(q,++c2sSeq[id]);const s=le32(q), iv=cat(new Uint8Array([0,id,0,0]),srvSalt,s), aad=cat(new Uint8Array([0,id]),s);return new Uint8Array(await wc.subtle.decrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},srvC2s,p.subarray(4)));};
+const emitAuth=b=>{authReply=b;for(const fn of authListeners)fn({target:{value:new DataView(b.buffer,b.byteOffset,b.byteLength)}});};
 let s=[0x31555042,0,0,0,0,0,0,2], assembly=Buffer.alloc(0), active=null, events=[], response='';
 const characteristics={
-4:{writeValueWithResponse:async data=>{response='OK '+Buffer.from(data).toString();events.push(Buffer.from(data).toString());if(Buffer.from(data).toString()==='ota')s=[0x31555042,0,0,0,0,0,0,1];},readValue:async()=>new TextEncoder().encode(response)},
-7:{readValue:async()=>{const b=new ArrayBuffer(32),v=new DataView(b);s.forEach((n,i)=>v.setUint32(i*4,n,true));return v;}},
+10:{
+  addEventListener:(t,fn)=>{if(t==='characteristicvaluechanged')authListeners.push(fn);},
+  removeEventListener:(t,fn)=>{authListeners=authListeners.filter(x=>x!==fn);},
+  startNotifications:async()=>{},
+  readValue:async()=>new DataView(authReply.buffer,authReply.byteOffset,authReply.byteLength),
+  writeValueWithResponse:async raw=>{
+    const p=new Uint8Array(raw.buffer||raw,raw.byteOffset||0,raw.byteLength), op=p[0];
+    if(op===0x20){const mode=p[2], pkC=p.subarray(3,68), kp=await wc.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);const pkS=new Uint8Array(await wc.subtle.exportKey('raw',kp.publicKey)), ns=Uint8Array.from({length:16},(_,i)=>i+1);const cmt=new Uint8Array(await wc.subtle.digest('SHA-256',cat(enc.encode('epass-ble-commit-v1'),pkS,pkC,ns)));hs={mode,pkC,kp,pkS,ns};emitAuth(cat(new Uint8Array([0x21,mode]),pkS,cmt));}
+    else if(op===0x22){hs.nc=p.subarray(1,17);emitAuth(cat(new Uint8Array([0x23]),hs.ns));}
+    else if(op===0x24){const peer=await wc.subtle.importKey('raw',hs.pkC,{name:'ECDH',namedCurve:'P-256'},false,[]);const z=new Uint8Array(await wc.subtle.deriveBits({name:'ECDH',public:peer},hs.kp.privateKey,256));const okm=await hkdf256(cat(hs.nc,hs.ns),z,cat(enc.encode('epass-ble-pair-v1'),new Uint8Array([hs.mode]),devMac,hs.pkC,hs.pkS),100);srvC2s=await wc.subtle.importKey('raw',okm.subarray(32,48),'AES-GCM',false,['decrypt']);srvS2c=await wc.subtle.importKey('raw',okm.subarray(48,64),'AES-GCM',false,['encrypt']);const kConf=okm.subarray(64,96);srvSalt=okm.subarray(96,100);const tagS=(await hmac256(kConf,cat(enc.encode('PAIR-S2C'),bondId,hs.nc,hs.ns))).subarray(0,16);emitAuth(cat(new Uint8Array([0x25,0]),bondId,tagS));}
+  }
+},
+4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response='OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,1];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
+7:{readValue:async()=>{const b=new ArrayBuffer(32),v=new DataView(b);s.forEach((n,i)=>v.setUint32(i*4,n,true));const out=await sealS2c(7,new Uint8Array(b));return new DataView(out.buffer,out.byteOffset,out.byteLength);}},
 6:{writeValueWithResponse:async fragment=>{
-  assert(fragment.length<=20);const part=Buffer.from(fragment),at=part.readUInt32LE();if(at===0)assembly=Buffer.alloc(0);assert.equal(at,assembly.length);assembly=Buffer.concat([assembly,part.subarray(4)]);
+  const plain=await openC2s(6,fragment);
+  assert(plain.length<=20);const part=Buffer.from(plain),at=part.readUInt32LE();if(at===0)assembly=Buffer.alloc(0);assert.equal(at,assembly.length);assembly=Buffer.concat([assembly,part.subarray(4)]);
   if(assembly.length!==2052)return;
   const f=assembly,op=f.readUInt32LE(4),session=f.readUInt32LE(8),seq=f.readUInt32LE(12),offset=f.readUInt32LE(16),len=f.readUInt32LE(20);
   assert.equal(f.readUInt32LE(),0x31555042);
   if(op===10){assert.equal(seq,1);active={session,seq:1,total:f.readUInt32LE(32),target:f.readUInt32LE(36),hash:f.subarray(40,72),data:Buffer.alloc(0)};}
   else{assert.equal(session,active.session);assert.equal(seq,++active.seq);assert.equal(offset,active.data.length);if(op===11)active.data=Buffer.concat([active.data,f.subarray(32,32+len)]);else{assert.equal(op,12);assert.equal(active.data.length,active.total);assert(crypto.createHash('sha256').update(active.data).digest().equals(active.hash));events.push('END '+active.target);}}
-  s=[0x31555042,session,seq,active.data.length,active.target===4 || (active.target===6 && op!==12)?0:active.data.length,op===12?4:3,0,active.target===4&&op!==12?1:2];
+  s=[0x31555042,session,seq,active.data.length,active.target===4?0:active.data.length,op===12?4:3,0,active.target===4&&op!==12?1:2];
 }}
 };
-const device={addEventListener:()=>{},gatt:{connected:true,connect:async()=>({getPrimaryService:async()=>({getCharacteristic:async uuid=>characteristics[Number(uuid[7])]})})}};
-const context={document:{getElementById:el},navigator:{bluetooth:{requestDevice:async()=>device}},crypto:crypto.webcrypto,TextEncoder,TextDecoder,DataView,Uint8Array,Uint32Array,Set,Date,Error,Promise,Number,Array,setTimeout:fn=>{fn();},window:{addEventListener:()=>{}}};
+const storage=new Map(), localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+const device={addEventListener:()=>{},gatt:{connected:true,connect:async()=>({getPrimaryService:async()=>({getCharacteristic:async uuid=>characteristics[parseInt(uuid.slice(6,8),16)]})})}};
+const context={document:{getElementById:el},navigator:{bluetooth:{requestDevice:async()=>device}},crypto:wc,Map,localStorage,TextEncoder,TextDecoder,DataView,Uint8Array,Uint32Array,Set,Date,Error,Promise,Number,Array,setTimeout:fn=>{fn();},clearTimeout:()=>{},window:{addEventListener:()=>{}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{await el('connect').onclick();const fit=el('ubootFit').files;el('ubootFit').files=[];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));el('ubootFit').files=fit;await el('start').onclick();assert.deepEqual(events,['ota','END 4','END 1','END 2','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,['ota','END 4','END 6','ota-finish']);})().catch(e=>{console.error(e);process.exitCode=1;});
+(async()=>{await el('connect').onclick();const fit=el('ubootFit').files;el('ubootFit').files=[];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));el('ubootFit').files=fit;await el('start').onclick();assert.deepEqual(events,['ota','END 4','END 1','END 2','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = subprocess.run(['node', '-e', script, str(Path(__file__).resolve().parents[1] / 'web/ota.js')], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

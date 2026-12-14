@@ -65,20 +65,31 @@ def main():
     parser.add_argument('--remote', default='/tmp/wifi-files-' + str(int(time.time())))
     parser.add_argument('--keep', action='store_true', help='保留样本，便于 USB 独立校验')
     parser.add_argument('--sizes', nargs='+', type=int, default=[0, 17, 65537])
+    parser.add_argument('--direct', type=int, default=0, metavar='N',
+                        help='先做 N 次 128 KiB C3 直收校验，绕过 SPI 和文件系统')
     args = parser.parse_args()
     if not args.token:
         parser.error('需要 --token 或 EPASS_WIFI_TOKEN')
+    if args.direct < 0:
+        parser.error('直收次数不能为负数')
     if len(set(args.sizes)) != len(args.sizes) or any(size < 0 for size in args.sizes):
         parser.error('样本长度应非负且不能重复')
     client = Client(args.url, args.token)
     try:
+        rates = []
+        for _ in range(args.direct):
+            data = os.urandom(128 * 1024)
+            start = time.monotonic()
+            client.benchmark(data)
+            rates.append(round(len(data) * 8e-6 / (time.monotonic() - start), 3))
+            print(f'C3 直收 {rates[-1]} Mbit/s', file=sys.stderr, flush=True)
         results = check(client, args.remote, args.sizes)
         if not args.keep:
             for item in results:
                 client.call(REMOVE, item['path'])
             client.call(REMOVE, args.remote)
         print(json.dumps(dict(result='passed', remote=args.remote, samples=results,
-                              kept=args.keep), ensure_ascii=False, indent=2), flush=True)
+                              direct_mbps=rates, kept=args.keep), ensure_ascii=False, indent=2), flush=True)
     finally:
         client.close()
 
