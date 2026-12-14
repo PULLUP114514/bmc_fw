@@ -320,11 +320,11 @@ SPI runtime/mailbox 的模拟测试，覆盖整帧长度、超时、取消和旧
 这些测试不替代真实 Wi-Fi、SPI 时序、功耗和吞吐验证。
 ## BLE 文件传输与菜单设置
 
-Next BMC 的同一 GATT 服务额外提供 `0008`（写请求分片）及 `0009`（读回复、选择回复偏移）。基础数据仍为 EFS1 小端帧。BMC 放行 stat、read、list、devinfo、catalog、thumbnail、capacity（1/2/4/9/12/13/14）以及下面列出的受限写入与菜单设置请求。一个连接只有一个进行中的文件请求。NimBLE 主机线程负责短分片，独立工作队列等待 Linux 侧的 SPI 回复。
+Next BMC 的同一 GATT 服务额外提供 `0008`（写请求分片）及 `0009`（读回复、选择回复偏移）。基础数据仍为 EFS1 小端帧。BMC 放行 stat、read、list、devinfo、reload_assets、catalog、thumbnail、capacity（1/2/4/9/10/12/13/14）以及下面列出的受限写入与菜单设置请求。一个连接只有一个进行中的文件请求。NimBLE 主机线程负责短分片，独立工作队列等待 Linux 侧的 SPI 回复。
 
 每次写 `0008` 的头为 `request_id:u32, total:u16, offset:u16`，随后为原始 EFS1 数据片段。总长 33–1948 B，offset 从零开始连续递增，ID 必须等于 EFS1 请求号。读 `0009` 的头为 `request_id:u32, total:u16, offset:u16, state:u8`，state 0 表示处理中，1 表示结果可读，2 表示转发失败。第一段自动从零偏移返回，后续用六字节 `request_id:u32, offset:u16` 写入 `0009` 后再读。单次 ATT 数据限于协商 MTU。断线清空游标、放弃在途回复；同一设备重连需发起新请求。
 
-普通文件不超过 65536 B 时，Android 使用同目录暂存文件 `.epass-upload-<1 至 16 位小写十六进制数>`。BLE 仅允许对该临时名称执行排他创建、分块写入、清理及改名（11/3/6/7），每次写入的结束位置不得超过 65536 B，目标文件名须在同一目录内。先分块回读核对，再改名发布。忘记网络时还允许删除固定路径 `/root/.epass/wifi.conf`。大文件继续走 Wi-Fi。
+普通文件不超过 65536 B 时，Android 使用同目录暂存文件 `.epass-upload-<1 至 16 位小写十六进制数>`。BLE 仅允许对该临时名称执行排他创建、分块写入、清理及改名（11/3/6/7），每次写入的结束位置不得超过 65536 B，目标文件名须在同一目录内。先分块回读核对，再改名发布。此外允许删除 `/dispimg/<非隐藏单层文件名>`（配合 `reload_assets` 刷新扩列图）以及忘记网络时删除固定路径 `/root/.epass/wifi.conf`。大文件继续走 Wi-Fi。
 
 操作 19 的路径固定为 `/`，offset 为 0。空请求读取设置，写请求的两个字节为字段编号和值，count 等于载荷字节数。`epnfiles` 通过本地 IPC 23 与运行中的主界面通信。响应按字段编号依次返回 8 个字节，具体范围见 [IPC 设置接口](../../drm_app_neo/docs/ipc_reference.md#settings-子模块)。此操作不传递任意命令。
 

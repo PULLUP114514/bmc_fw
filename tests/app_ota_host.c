@@ -71,26 +71,10 @@ static void ack(uint32_t seq, uint32_t consumed, uint32_t durable)
 }
 static void enter_updater(void)
 {
-    app_ota_frame_t hello = {.op=1, .arg=2};
+    app_ota_frame_t hello = {.op=1, .arg=1};
     app_ota_seal(&hello); receive(&hello, epoch);
-    assert(status.stage == 0 && !protocol_mode && !completed_fit);
-    hello.arg=1; app_ota_seal(&hello); receive(&hello, epoch);
-    app_ota_frame_t f = {.op=10, .session=41, .seq=1, .length=40};
-    uint32_t size=3, dest=4;
-    memcpy(f.payload,&size,4); memcpy(f.payload+4,&dest,4);
-    upload(&f);
-    app_ota_frame_t reply = {.op=3, .session=41, .seq=1};
-    app_ota_seal(&reply); receive(&reply, epoch);
-    f=(app_ota_frame_t){.op=11, .session=41, .seq=2, .length=3};
-    memcpy(f.payload,"fit",3); upload(&f);
-    reply.seq=2; reply.offset=3; app_ota_seal(&reply); receive(&reply, epoch);
+    assert(status.stage == 0 && protocol_mode);
     hello.arg=2; app_ota_seal(&hello); receive(&hello, epoch);
-    assert(status.stage == 1 && !completed_fit);
-    f=(app_ota_frame_t){.op=12, .session=41, .seq=3, .offset=3};
-    upload(&f);
-    reply.seq=3; app_ota_seal(&reply); receive(&reply, epoch);
-    assert(completed_fit && !completed_image);
-    app_ota_seal(&hello); receive(&hello, epoch);
     assert(status.stage == 2);
     hello.arg=1; app_ota_seal(&hello); receive(&hello, epoch);
     assert(status.stage == 2);
@@ -160,7 +144,7 @@ static void test_control_fifo(void)
     assert(queue_count == 4 && queue_size == 44);
     for (unsigned n = 0; n < 4; ++n) {
         receive_one();
-        assert(protocol_mode && status.stage == n % 2 + 1);
+        assert(protocol_mode && status.stage == (n % 2) * 2);
     }
     assert(!queue_count);
     app_ota_normal_boot();
@@ -241,8 +225,7 @@ static void test_fast_ota(void)
     app_ota_frame_t hello = {.op=1, .arg=2, .offset=APP_OTA_FAST_CAP};
     app_ota_seal(&hello);
     receive(&hello, epoch);
-    assert(!fast_capable && !app_ota_fast_available());
-    completed_fit = true;
+    assert(fast_capable && !app_ota_fast_available());
     receive(&hello, epoch);
     assert(fast_capable && status.stage == 2);
     app_ota_frame_t *frame;
@@ -345,7 +328,8 @@ int main(void)
     hello.arg=1; app_ota_seal(&hello); receive(&hello, epoch);
     app_ota_seal(&begin);
     assert(!app_ota_upload_valid(&begin,&status,0,0));
-    dest=4; memcpy(begin.payload+4,&dest,4); upload(&begin); ack(1,0,0);
+    enter_updater();
+    dest=5; memcpy(begin.payload+4,&dest,4); upload(&begin); ack(1,0,0);
     upload(&data); ack(2,3,0); upload(&end); ack(3,3,0);
     assert(status.state == 4 && !completed_image);
     assert(app_ota_command("ota-finish",msg,sizeof(msg)) != ESP_OK);
@@ -364,8 +348,8 @@ int main(void)
     assert(app_ota_command("ota",msg,sizeof(msg)) == ESP_OK);
     enter_updater();
     error.session=42; error.seq=1; app_ota_seal(&error); receive(&error,epoch);
-    assert(status.state == 4);
-    error.session=41; error.seq=3; app_ota_seal(&error); receive(&error,epoch);
+    assert(status.state == 0);
+    error.session=0; error.seq=0; app_ota_seal(&error); receive(&error,epoch);
     assert(status.state == 5 && status.error == 100);
     assert(app_ota_command("ota-finish",msg,sizeof(msg)) != ESP_OK);
     assert(app_ota_command("ota",msg,sizeof(msg)) == ESP_OK);
@@ -387,10 +371,10 @@ int main(void)
     bounds.session=42;
     assert(!app_ota_upload_valid(&begin,&bounds,0,0));
     assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_OK);
-    hello = (app_ota_frame_t){.op=1,.arg=1};
+    hello = (app_ota_frame_t){.op=1,.arg=2};
     app_ota_seal(&hello); receive(&hello,epoch);
     begin = (app_ota_frame_t){.op=10,.session=42,.seq=1,.length=40};
-    size=3; dest=4;
+    size=3; dest=5;
     memcpy(begin.payload,&size,4); memcpy(begin.payload+4,&dest,4); app_ota_seal(&begin);
     assert(app_ota_submit_frame((uint8_t *)&begin, sizeof(begin)-1) == ESP_ERR_INVALID_SIZE);
     app_ota_frame_t *leased, *second;
@@ -440,10 +424,10 @@ int main(void)
     end=(app_ota_frame_t){.op=12,.session=42,.seq=3,.offset=3}; app_ota_seal(&end);
     assert(app_ota_submit_frame((uint8_t *)&end,sizeof(end)) == ESP_OK);
     ack(3,3,0);
-    assert(completed_fit && !queued);
+    assert(!completed_image && !queued);
     assert(app_ota_submit_frame((uint8_t *)&end,sizeof(end)) == ESP_OK);
     assert(app_ota_command("ota",msg,sizeof(msg)) == ESP_OK);
-    hello.arg=1; app_ota_seal(&hello); receive(&hello,epoch);
+    hello.arg=2; app_ota_seal(&hello); receive(&hello,epoch);
     uint8_t fragment[20]={0}; memcpy(fragment+4,&begin,16);
     assert(app_ota_upload(fragment,sizeof(fragment)) == ESP_OK);
     assert(app_ota_submit_frame((uint8_t *)&begin,sizeof(begin)) == ESP_ERR_INVALID_STATE);
@@ -464,7 +448,7 @@ int main(void)
     rx_item_t queued_item; memcpy(&queued_item,queued_slots[queue_head],sizeof(queued_item));
     assert(queued_item.generation==epoch);
     receive_one();
-    assert(queue_wait==portMAX_DELAY && signal_count && status.stage==1);
+    assert(queue_wait==portMAX_DELAY && signal_count && status.stage==2);
     app_ota_spi_reset();
     assert(xQueueSend(incoming, &queued_item, 0));
     receive_one();assert(!protocol_mode);

@@ -18,7 +18,7 @@ Linux 补丁 0025 与设备端 epnbmc 提供 USB 配网和 APP 请求 FEL 入口
 
 ## USB 维护结束
 
-D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的两种帧。仅更新 NAND 时，U-Boot 发送 `EPASS-DFU-DONE` 请求冷启动。组合更新通过 `EPASS-DFU-NEXT` 把下一次上电改回正常启动，但不立即复位，D1s 继续运行外设桥。主机完成 ESP 写入和回读后才请求重启 BMC。首次从未支持 NEXT 的固件升级时，复位后仍可能再进入 FEL 一次，主机按原端口完成启动。
+D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的两种帧。仅更新 NAND 时，srgnboot 发送 `EPASS-DFU-DONE` 请求冷启动。组合更新通过 `EPASS-DFU-NEXT` 把下一次上电改回正常启动，但不立即复位，D1s 继续运行外设桥。主机完成 ESP 写入和回读后才请求重启 BMC。首次从未支持 NEXT 的固件升级时，复位后仍可能再进入 FEL 一次，主机按原端口完成启动。
 
 ## 功能与接口
 
@@ -38,7 +38,7 @@ D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的�
 BLE 调试为单连接加密服务。引脚配置见
 [board_pins.h](main/board_pins.h) 和 [Kconfig](main/Kconfig.projbuild)。
 
-OTA 支持 D1s `boot/rootfs/opensbi` 和 ESP `bmc`。系统分区更新前需要上传完整 U-Boot FIT，单独更新 ESP 无需 FIT。CH32 固件与 srgnboot 同属 ESP 应用。首级在 APP READY 前经 SPI0 op 8 按偏移取最多 1952 字节，校验完整摘要后刷写。独立目标 6 已停用。
+OTA 支持 D1s `boot/rootfs/opensbi` 和 ESP `bmc`。系统分区由内嵌的 srgnboot 直接更新。首级以 HELLO 1 探测请求，HELLO 2 就绪后客户端直接上传系统镜像。首次切换协议先单独升级 ESP 并重启。CH32 固件与 srgnboot 同属 ESP 应用。首级在 APP READY 前经 SPI0 op 8 按偏移取最多 1952 字节，校验完整摘要后刷写。独立目标 6 已停用。
 ESP 应用写入备用槽，校验后暂存，`ota-finish` 提交，`ota-reboot` 重启。
 分帧自更新未完成且连续 120 秒没有进度时，BMC 保持 pending 并重启进救援。ESP OTA 保留 bootloader 和分区表。
 
@@ -211,7 +211,7 @@ ESP 的 `boot_logo` 区域位于 `0x320000..0x39ffff`，新设置先写另一个
 
 设置时缓存组合 eGON 的长度、加和及所用固件标识。换版后，BMC 根据记录里的
 资产加和与新 srgnboot 头重新计算这两个数值。D1s BootROM 在 SPI0 上读取的
-前两个副本含已选 Logo，后六个保留裸首级，由其绘制 BIOS 启动画面。齿轮救援仍读取独立救援镜像。
+前六个虚拟副本含已选 Logo，最后两个保留裸首级，由其绘制 BIOS 启动画面。齿轮救援仍读取独立救援镜像。
 bootloader 和应用的 RTC 保留配置必须一致，见
 [恢复组件](bootloader_components/bmc_rescue/README.md)。
 

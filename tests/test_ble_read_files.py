@@ -19,10 +19,12 @@ class BleReadFilesTest(unittest.TestCase):
             def allowed(op, path=b"/", count=0, offset=0, extra=b"", device_id=7):
                 frm = struct.pack("<IHHIIQII", 0x31534645, 1, op, 7, 0, offset, count, len(path)) + path + extra
                 return bool(gate(frm, len(frm), device_id))
-            for op in (1, 2, 4, 9, 12, 13, 14):
+            for op in (1, 2, 4, 9, 10, 12, 13, 14):
                 self.assertTrue(allowed(op, count=119 if op in (2, 4) else 0))
-            for op in (3, 5, 6, 7, 8, 10, 11, 15, 16, 255):
+            for op in (3, 5, 6, 7, 8, 11, 15, 16, 255):
                 self.assertFalse(allowed(op))
+            self.assertFalse(allowed(10, b"/dispimg"))
+            self.assertFalse(allowed(10, offset=1))
             self.assertTrue(allowed(2, b"/assets/" + b"a" * 500, 1916, 2**40))
             self.assertFalse(allowed(2, count=1917))
             self.assertFalse(allowed(2, count=1, extra=b"x"))
@@ -41,6 +43,14 @@ class BleReadFilesTest(unittest.TestCase):
             self.assertFalse(allowed(3, b"/other", 1, 0, b"x"))
             self.assertTrue(allowed(6, staging))
             self.assertTrue(allowed(6, b"/root/.epass/wifi.conf"))
+            self.assertTrue(allowed(6, b"/dispimg/card-01.jpg"))
+            self.assertFalse(allowed(6, b"/dispimg"))
+            self.assertFalse(allowed(6, b"/dispimg/"))
+            self.assertFalse(allowed(6, b"/dispimg/.hidden.jpg"))
+            self.assertFalse(allowed(6, b"/dispimg/.."))
+            self.assertFalse(allowed(6, b"/dispimg/sub/card.jpg"))
+            self.assertFalse(allowed(6, b"/dispimg/card.jpg", offset=1))
+            self.assertFalse(allowed(6, b"/dispimg/card.jpg", count=1, extra=b"x"))
             self.assertFalse(allowed(6, b"/root/.epass/epass_cfg.bin"))
             self.assertTrue(allowed(7, staging, 9, extra=b"/assets/a"))
             self.assertFalse(allowed(7, staging, 9, extra=b"/others/a"))

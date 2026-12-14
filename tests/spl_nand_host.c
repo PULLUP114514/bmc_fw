@@ -312,13 +312,13 @@ static void logo_pages(unsigned base_size)
     put_le32(combined+12,info.egon_checksum);
     assert(spl_nand_start()==ESP_OK);
     spl_nand_logo_publish(1,asset,&info);
-    for (unsigned copy=0;copy<3;copy++) {
-        const uint8_t *expected=copy>=2 ? stock : combined;
-        unsigned size=copy>=2 ? base_size : info.egon_len;
+    for (unsigned copy=0;copy<8;copy++) {
+        const uint8_t *expected=copy>=6 ? stock : combined;
+        unsigned size=copy>=6 ? base_size : info.egon_len;
         unsigned pages=(size+PAGE_SIZE-1)/PAGE_SIZE;
         for (unsigned i=0;i<pages+1;i++) {
             unsigned page=i ? i-1 : 0, row=copy*PAGE_COUNT+page;
-            const uint8_t read[]={0x13,0,0,row};
+            const uint8_t read[]={0x13,0,row >> 8,row};
             exchange(read,sizeof(read),NULL);
             if (!copy && !page) assert(spl_nand_logo_busy(1));
             check_cache(expected+page*PAGE_SIZE);

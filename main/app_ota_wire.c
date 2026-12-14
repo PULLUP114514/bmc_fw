@@ -50,7 +50,6 @@ bool app_ota_upload_valid(const app_ota_frame_t *f, const app_ota_status_t *s,
         memcpy(&size, f->payload, 4); memcpy(&dest, f->payload + 4, 4);
         return (s->state == 0 || s->state == 4) && f->session != s->session && f->seq == 1 && !f->offset && f->length == 40 && size &&
                ((s->stage == APP_OTA_STAGE_BMC && dest == APP_OTA_TARGET_BMC && size >= 288 && size <= 0x180000) ||
-                (s->stage == 1 && dest == 4 && size <= 4u * 1024 * 1024) ||
                 (s->stage == 2 && ((dest == 1 && size <= 10u * 1024 * 1024) ||
                  (dest == 2 && size <= 28u * 1024 * 1024 && !(size % (128u * 1024))) ||
                  (dest == 3 && size <= 1024u * 1024) || (dest == 5 && size <= 32u * 1024 * 1024))));

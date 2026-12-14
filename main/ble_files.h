@@ -18,6 +18,16 @@ static inline bool ble_upload_path(const uint8_t *path, size_t len, size_t *dire
     return true;
 }
 
+static inline bool ble_dispimg_file(const uint8_t *path, size_t len)
+{
+    const char prefix[] = "/dispimg/";
+    if (len <= sizeof(prefix) - 1 || memcmp(path, prefix, sizeof(prefix) - 1)) return false;
+    if (path[sizeof(prefix) - 1] == '.') return false;
+    for (size_t i = sizeof(prefix) - 1; i < len; ++i)
+        if (path[i] < 32 || path[i] == '/' || path[i] == '\\' || path[i] == 127) return false;
+    return true;
+}
+
 static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t id)
 {
     uint32_t fields[8];
@@ -33,7 +43,8 @@ static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t 
     if (op == 19)
         return zero_offset && fields[7] == 1 && fields[6] == extra && (extra == 0 || extra == 2);
     const char profile[] = "/root/.epass/wifi.conf";
-    if (op == 6 && fields[7] == sizeof(profile) - 1 && !memcmp(path, profile, sizeof(profile) - 1))
+    if (op == 6 && ((fields[7] == sizeof(profile) - 1 && !memcmp(path, profile, sizeof(profile) - 1)) ||
+                    ble_dispimg_file(path, fields[7])))
         return zero_offset && !extra && !fields[6];
     if (op == 3 || op == 6 || op == 7 || op == 11) {
         size_t dir;
@@ -49,7 +60,7 @@ static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t 
     switch (op) {
     case 2: case 4:
         return fields[6] > 0 && fields[6] <= 1916;
-    case 9: case 12: case 14:
+    case 9: case 10: case 12: case 14:
         if (fields[7] != 1) return false;
         /* fall through */
     case 1: case 13:

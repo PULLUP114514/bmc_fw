@@ -51,32 +51,32 @@ assert.deepEqual(lengths,[1,128,2,1]);assert.deepEqual(probes,[1,1]);
 context.fetch=async(url,options)=>{if(url==='/v1/capabilities')return{ok:false,status:404};const view=new DataView(options.body.buffer,options.body.byteLength-2052),op=view.getUint32(4,true),consumed=view.getUint32(16,true)+(op===11?view.getUint32(20,true):0);return{ok:true,arrayBuffer:async()=>ack(view.getUint32(8,true),view.getUint32(12,true),consumed,op===12?4:3,op===12?consumed:0)}};
 await context.api.upload({data:new Uint8Array(63488),hash:new Uint8Array(32)},1);
 function setupUpdate(target,extra={}) {
-  el('target').value=String(target);el('file').files=[target===7?bmcFile(288):fileOf(4)];el('hash').value='';el('ubootFit').files=[];
+  el('target').value=String(target);el('file').files=[target===7?bmcFile(288):fileOf(4)];el('hash').value='';
   for(const id of ['extraBoot','extraRootfs','extraOpensbi','extraBmc']) el(id).files=extra[id]?[extra[id]]:[];
 }
 let updateEvents=[],updateStage=0,updateTarget=0,failTarget=0;
 context.fetch=async(url,options)=>{
   let reply;
-  if(url==='/v1/control') {const command=options.body;updateEvents.push(command);if(command==='ota-bmc')updateStage=3;if(command==='ota')updateStage=1;reply=new TextEncoder().encode('OK '+command).buffer;}
+  if(url==='/v1/control') {const command=options.body;updateEvents.push(command);if(command==='ota-bmc')updateStage=3;if(command==='ota')updateStage=2;reply=new TextEncoder().encode('OK '+command).buffer;}
   else if(url==='/v1/status') reply=ack(0,0,0,0,0,updateStage);
   else if(url==='/v1/capabilities') reply=new TextEncoder().encode('{}').buffer;
   else {const view=new DataView(options.body.buffer,options.body.byteLength-2052),op=view.getUint32(4,true),consumed=view.getUint32(16,true)+(op===11?view.getUint32(20,true):0);
     if(op===10){updateTarget=view.getUint32(36,true);updateEvents.push('target'+updateTarget);}
-    if(op===12){updateEvents.push('end'+updateTarget);if(updateTarget===failTarget)return{ok:false,status:409};if(updateTarget===4)updateStage=2;}
-    reply=ack(view.getUint32(8,true),view.getUint32(12,true),consumed,op===12?4:3,[4,5].includes(updateTarget)?0:consumed,updateStage);
+    if(op===12){updateEvents.push('end'+updateTarget);if(updateTarget===failTarget)return{ok:false,status:409};}
+    reply=ack(view.getUint32(8,true),view.getUint32(12,true),consumed,op===12?4:3,updateTarget===5?0:consumed,updateStage);
   }
   return{ok:true,arrayBuffer:async()=>reply};
 };
 setupUpdate(7);await el('start').onclick();
 assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('尚未重启'));
 await el('boot').onclick();assert.equal(updateEvents.at(-1),'ota-reboot');
-updateEvents=[];setupUpdate(1,{extraBmc:bmcFile(288)});el('ubootFit').files=[fileOf(4)];await el('start').onclick();
-assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota','target4','end4','target1','end1','ota-finish']);await el('boot').onclick();assert.equal(updateEvents.at(-1),'ota-reboot');
-updateEvents=[];setupUpdate(1);el('ubootFit').files=[fileOf(4)];await el('start').onclick();await el('boot').onclick();assert.equal(updateEvents.at(-1),'boot');
-for(const [target,extras] of [[7,{extraBmc:bmcFile(288)}],[5,{extraBmc:bmcFile(288)}],[6,{}],[7,{extraBoot:fileOf(4)}]]) {
+updateEvents=[];setupUpdate(1,{extraBmc:bmcFile(288)});await el('start').onclick();
+assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota','target1','end1','ota-finish']);await el('boot').onclick();assert.equal(updateEvents.at(-1),'ota-reboot');
+updateEvents=[];setupUpdate(1);await el('start').onclick();await el('boot').onclick();assert.equal(updateEvents.at(-1),'boot');
+for(const [target,extras] of [[7,{extraBmc:bmcFile(288)}],[5,{extraBmc:bmcFile(288)}],[6,{}]]) {
   updateEvents=[];setupUpdate(target,extras);await el('start').onclick();assert.deepEqual(updateEvents,[]);assert.equal(el('boot').disabled,true);
 }
-updateEvents=[];failTarget=1;setupUpdate(7,{extraBoot:fileOf(4)});el('ubootFit').files=[fileOf(4)];await el('start').onclick();assert(updateEvents.includes('end7'));assert(!updateEvents.includes('ota-finish'));assert.equal(el('boot').disabled,true);
+updateEvents=[];failTarget=1;setupUpdate(7,{extraBoot:fileOf(4)});await el('start').onclick();assert(updateEvents.includes('end7'));assert(!updateEvents.includes('ota-finish'));assert.equal(el('boot').disabled,true);
 const bleElements=new Map(), bleEl=id=>{if(!bleElements.has(id))bleElements.set(id,{value:'',files:[],removeAttribute(name){delete this[name];}});return bleElements.get(id);};
 let commands=[],response='';const ready={mode:'sta',state:'ready',ssid:'网络',ip:'192.0.2.1',url:'http://192.0.2.1',token:'session-secret',ap_password:''};
 const webcrypto=crypto.webcrypto, enc=new TextEncoder(), dec=new TextDecoder();

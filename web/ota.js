@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id), uuid = n => `6e4000${n.toString(16).padStart(2, '0')}-b5a3-f393-e0a9-e50e24dcca9e`;
-  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 4: 4<<20, 5: 32<<20, 7: 1536<<10};
+  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 5: 32<<20, 7: 1536<<10};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let device, chars, bleCipher = null, cleanupAuth = null, httpToken = null, busy = false, cancelled = false, completed = false, completedBmc = false;
   const connected = () => Boolean(httpToken || (device?.gatt.connected && bleCipher));
@@ -235,7 +235,7 @@
     }
     if(batch.length) await sendBatch(batch,limit);
     const end=await send(frame(12,session,seq,data.length));
-    if(![4,5].includes(target) && end.durable!==data.length) throw Error('END 持久化字节数不符');
+    if(target!==5 && end.durable!==data.length) throw Error('END 持久化字节数不符');
   }
 
   function showProgress(s,session,seq) { $('received').value=s.consumed; $('durable').value=s.durable; $('status').textContent=`session ${session.toString(16)} / seq ${seq}\n已接收 ${s.consumed} B\n已持久化 ${s.durable} B`; }
@@ -296,7 +296,7 @@
   $('wifiStop').onclick=async()=>{busy=true;controls();try{await control('wifi-stop');$('wifiOpen').hidden=true;$('wifiOpen').removeAttribute('href');$('apPassword').value='';$('wifiInfo').textContent='Wi-Fi 已停止';notice('Wi-Fi 已停止');}catch(e){notice(e.message);}finally{busy=false;controls();}};
   if(typeof location!=='undefined' && location.protocol==='http:') {
     const params=new URLSearchParams(location.hash.slice(1)), token=params.get('token');
-    if(token) {httpToken=token;history.replaceState(null,'',location.pathname+location.search);notice('已接入设备 Wi-Fi 上传页；请选择更新镜像，更新 D1s 时还需完整 U-Boot。');$('wifiSetup').hidden=true;}
+    if(token) {httpToken=token;history.replaceState(null,'',location.pathname+location.search);notice('已接入设备 Wi-Fi 上传页；请选择更新镜像。');$('wifiSetup').hidden=true;}
   }
   $('connect').onclick=async()=>{ try { if(!navigator.bluetooth) throw Error('此浏览器不支持 Web Bluetooth，请使用支持的 Chrome / Edge'); device=await navigator.bluetooth.requestDevice({filters:[{services:[uuid(1)]}]}); device.addEventListener('gattserverdisconnected',()=>{bleCipher=null;notice('蓝牙已断开');controls();}); await bind(); await read(); notice('BMC 已连接'); } catch(e){notice(e.message);} finally{controls();} };
   $('start').onclick=async()=>{
@@ -305,12 +305,12 @@
       const target=Number($('target').value), image=await load($('file').files[0],target);
       const images=[{image,target}], seen=new Set([target]);
       for(const [id,extraTarget] of [['extraBoot',1],['extraRootfs',2],['extraOpensbi',3],['extraBmc',7]]) {const file=$(id).files[0];if(!file) continue;if(target===5 || seen.has(extraTarget)) throw Error('仅校验不能追加目标，且更新目标不能重复');images.push({image:await load(file,extraTarget),target:extraTarget});seen.add(extraTarget);}
-      const bmc=images.find(entry=>entry.target===7), others=images.filter(entry=>entry.target!==7), uboot=others.length?await load($('ubootFit').files[0],4):null;
+      const bmc=images.find(entry=>entry.target===7), others=images.filter(entry=>entry.target!==7);
       const hex=Array.from(image.hash,b=>b.toString(16).padStart(2,'0')).join(''), expected=$('hash').value.trim().toLowerCase();
       if(expected && (!/^[0-9a-f]{64}$/.test(expected) || expected!==hex)) throw Error('预期 SHA256 与文件不符');
       notice(`SHA256 ${hex} · 正在进入更新模式`);
       if(bmc) {await control('ota-bmc');await stage(3);notice('正在写入 BMC 备用槽；END 后暂存，不切槽、不重启');await upload(bmc.image,7);}
-      if(others.length) {await control('ota');await stage(1);notice('正在上传完整 U-Boot FIT 至 RAM');await upload(uboot,4);await stage(2);for(const entry of others) {notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);await upload(entry.image,entry.target);}}
+      if(others.length) {await control('ota');await stage(2);for(const entry of others) {notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);await upload(entry.image,entry.target);}}
       if(target!==5) {await control('ota-finish');completed=true;completedBmc=Boolean(bmc);notice('全部 END 已确认，更新已提交，尚未重启；可点击启动已更新系统。');} else notice('END 已确认，传输及 SHA256 校验通过；未写入 NAND，保持更新模式。');
     } catch(e){notice(`更新未完成：${e.message}`);} finally{
       if(cancelled && connected()) { try{await control('ota-abort');notice('已中止，设备保持更新状态');}catch(e){notice(e.message);} }

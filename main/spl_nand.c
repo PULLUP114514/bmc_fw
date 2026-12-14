@@ -307,8 +307,8 @@ static const uint8_t *IRAM_ATTR select_page(unsigned row, bool begin)
     portENTER_CRITICAL_ISR(&cache_lock);
     selected_cache = -1;
     if (!page && begin) {
-        /* A transient transfer error gets one retry before the bare image. */
-        unsigned view = row < 2 * PAGE_COUNT && !recovery_image ? desired_view : 0;
+        /* Reserve the final two ROM copies for booting without a damaged asset. */
+        unsigned view = row < 6 * PAGE_COUNT && !recovery_image ? desired_view : 0;
         if (view != active_view) ++cache_epoch;
         active_view = view;
         reading_view = view;

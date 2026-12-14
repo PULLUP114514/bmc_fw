@@ -144,7 +144,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
 class TransactionTests(unittest.IsolatedAsyncioTestCase):
     async def test_bmc_mixed_transaction_order_and_failure(self):
         for targets in ((7,), (1, 3, 7)):
-            for fail_target in (None, *targets, 4 if len(targets) > 1 else 7, 'ota-finish'):
+            for fail_target in (None, *targets, 'ota-finish'):
                 events = []
                 class Updater:
                     async def control(self, command):
@@ -157,7 +157,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                         events.append(('image', target))
                         if target == fail_target:
                             raise RuntimeError('failed')
-                operation = ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), b'fit', [(b'image', target) for target in targets])
+                operation = ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'image', target) for target in targets])
                 if fail_target is not None:
                     with self.assertRaisesRegex(RuntimeError, 'failed'):
                         await operation
@@ -168,7 +168,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     await operation
                     expected = ['ota-bmc', ('stage', 3), ('image', 7)]
                     if len(targets) > 1:
-                        expected += ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 3)]
+                        expected += ['ota', ('stage', 2), ('image', 1), ('image', 3)]
                     self.assertEqual(events, expected + ['ota-finish', 'ota-reboot'])
 
     async def test_bmc_only_needs_no_fit_and_invalid_other_image_prevents_upload(self):
@@ -178,10 +178,10 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             bmc.write_bytes(b'\xe9' + bytes(287))
             touch.write_bytes(b'bad')
             args = types.SimpleNamespace(target='bmc', image=bmc, extra_images=[], sha256=None,
-                                         boot=False, uboot_fit=None, url='http://device', token='secret', timeout=1)
+                                         boot=False, url='http://device', token='secret', timeout=1)
             with patch.object(ota, 'update_transaction') as transaction, patch.object(ota, 'HttpUploader'):
                 await ota.run(args)
-                self.assertIsNone(transaction.call_args.args[2])
+                self.assertEqual(transaction.call_args.args[2], [(bmc.read_bytes(), 7)])
                 transaction.reset_mock()
                 args.extra_images = [f'touch={touch}']
                 with self.assertRaisesRegex(ValueError, '--image'):
@@ -203,11 +203,11 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             args = types.SimpleNamespace(boot=False)
             if fail:
                 with self.assertRaisesRegex(RuntimeError, 'OpenSBI'):
-                    await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
+                    await ota.update_transaction(Updater(), args, [(b'SBI!', 3)])
                 self.assertNotIn('ota-finish', events)
             else:
-                await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
-                self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 3), 'ota-finish'])
+                await ota.update_transaction(Updater(), args, [(b'SBI!', 3)])
+                self.assertEqual(events, ['ota', ('stage', 2), ('image', 3), 'ota-finish'])
 
     async def test_mtu_checked_before_ota_control(self):
         for negotiated, succeeds in ((23, False), (247, True)):
@@ -234,9 +234,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError('reached control')
 
             with tempfile.TemporaryDirectory() as directory:
-                fit = Path(directory) / 'fit'
-                fit.write_bytes(b'fit')
-                args = types.SimpleNamespace(uboot_fit=fit, address='fake', timeout=1, att_payload=244)
+                args = types.SimpleNamespace(address='fake', timeout=1, att_payload=244)
                 passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
                 with patch.object(ota, 'load_images', return_value=[(b'test', 5)]), \
                         patch.object(ota, '_load_ble_session', return_value=passthrough), \
@@ -276,22 +274,15 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             rootfs = Path(directory) / 'rootfs'
             boot.write_bytes(b'boot')
             rootfs.write_bytes(bytes(128 << 10))
-            fit = Path(directory) / 'u-boot.img'
-            fit.write_bytes(b'fit')
-            args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, uboot_fit=fit, address='fake', timeout=1, att_payload=20)
+            args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, address='fake', timeout=1, att_payload=20)
             passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
             with patch.object(ota, '_load_ble_session', return_value=passthrough), \
                     patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}), patch.object(ota, 'Uploader', Updater):
                 await ota.run(args)
-            self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 2), 'ota-finish', 'boot'])
+            self.assertEqual(events, ['ota', ('stage', 2), ('image', 1), ('image', 2), 'ota-finish', 'boot'])
             rootfs.write_bytes(b'not aligned')
             with self.assertRaisesRegex(ValueError, '128 KiB'):
                 ota.load_images(args)
-
-    async def test_missing_fit_rejected_before_connection(self):
-        with patch.object(ota, 'load_images', return_value=[(b'boot', 1)]):
-            with self.assertRaisesRegex(ValueError, '--uboot-fit'):
-                await ota.run(types.SimpleNamespace(uboot_fit=None))
 
     async def test_ble_and_wifi_provisioning_require_explicit_address(self):
         for route in ({}, {'wifi_sta': 'test-network'}, {'wifi_ap': True}):
@@ -316,7 +307,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=client)}):
             await ota.run(args)
         http.assert_called_once_with(args.url, args.token, args.timeout)
-        transaction.assert_awaited_once_with(updater, args, None, images)
+        transaction.assert_awaited_once_with(updater, args, images)
         updater.close.assert_called_once_with()
         client.assert_not_called()
 
@@ -324,7 +315,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
 class CliTests(unittest.TestCase):
     def test_bmc_payload_limit_checked_before_run(self):
         for payload in (4, 245, 512):
-            with patch('sys.argv', ['bmc_ota.py', 'verify', 'test.bin', '--uboot-fit', 'fit', '--att-payload', str(payload)]), patch.object(ota, 'run') as run:
+            with patch('sys.argv', ['bmc_ota.py', 'verify', 'test.bin', '--att-payload', str(payload)]), patch.object(ota, 'run') as run:
                 with self.assertRaises(SystemExit) as caught:
                     ota.main()
                 self.assertEqual(caught.exception.code, 2)
@@ -332,17 +323,11 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '5..244'):
             ota.Uploader(FakeClient(), att_payload=245)
 
-    def test_fit_required_and_legacy_option_alias(self):
-        for option in ('--uboot-fit', '--rescue-fit'):
-            async def check(args):
-                self.assertEqual(args.uboot_fit, Path('u-boot.img'))
-                self.assertIsNone(args.address)
-            with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin', option, 'u-boot.img']), patch.object(ota, 'run', check):
-                ota.main()
-        with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin']):
-            with self.assertRaises(SystemExit) as caught:
-                ota.main()
-            self.assertEqual(caught.exception.code, 2)
+    def test_boot_needs_only_image(self):
+        async def check(args):
+            self.assertEqual(args.target, "boot")
+        with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin']), patch.object(ota, 'run', check):
+            ota.main()
 
 
 class WebClientTests(unittest.TestCase):
@@ -352,7 +337,7 @@ class WebClientTests(unittest.TestCase):
 const fs=require('fs'), vm=require('vm'), assert=require('assert'), crypto=require('crypto');
 const elements=new Map(), el=id=>{if(!elements.has(id))elements.set(id,{value:'',files:[],disabled:false});return elements.get(id);};
 const bytesFile=data=>({size:data.length,arrayBuffer:async()=>Uint8Array.from(data).buffer});
-el('target').value='1';el('ubootFit').files=[bytesFile(Buffer.from('fit'))];el('file').files=[bytesFile(Buffer.from('boot'))];
+el('target').value='1';el('file').files=[bytesFile(Buffer.from('boot'))];
 el('extraRootfs').files=[bytesFile(Buffer.alloc(128*1024))];
 const wc=crypto.webcrypto, enc=new TextEncoder(), dec=new TextDecoder();
 const cat=(...a)=>{const o=new Uint8Array(a.reduce((s,x)=>s+x.length,0));let p=0;for(const x of a){o.set(x,p);p+=x.length;}return o;};
@@ -379,7 +364,7 @@ const characteristics={
     else if(op===0x24){const peer=await wc.subtle.importKey('raw',hs.pkC,{name:'ECDH',namedCurve:'P-256'},false,[]);const z=new Uint8Array(await wc.subtle.deriveBits({name:'ECDH',public:peer},hs.kp.privateKey,256));const okm=await hkdf256(cat(hs.nc,hs.ns),z,cat(enc.encode('epass-ble-pair-v1'),new Uint8Array([hs.mode]),devMac,hs.pkC,hs.pkS),100);srvC2s=await wc.subtle.importKey('raw',okm.subarray(32,48),'AES-GCM',false,['decrypt']);srvS2c=await wc.subtle.importKey('raw',okm.subarray(48,64),'AES-GCM',false,['encrypt']);const kConf=okm.subarray(64,96);srvSalt=okm.subarray(96,100);const tagS=(await hmac256(kConf,cat(enc.encode('PAIR-S2C'),bondId,hs.nc,hs.ns))).subarray(0,16);emitAuth(cat(new Uint8Array([0x25,0]),bondId,tagS));}
   }
 },
-4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response='OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,1];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
+4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response='OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,2];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
 7:{readValue:async()=>{const b=new ArrayBuffer(32),v=new DataView(b);s.forEach((n,i)=>v.setUint32(i*4,n,true));const out=await sealS2c(7,new Uint8Array(b));return new DataView(out.buffer,out.byteOffset,out.byteLength);}},
 6:{writeValueWithResponse:async fragment=>{
   const plain=await openC2s(6,fragment);
@@ -389,14 +374,14 @@ const characteristics={
   assert.equal(f.readUInt32LE(),0x31555042);
   if(op===10){assert.equal(seq,1);active={session,seq:1,total:f.readUInt32LE(32),target:f.readUInt32LE(36),hash:f.subarray(40,72),data:Buffer.alloc(0)};}
   else{assert.equal(session,active.session);assert.equal(seq,++active.seq);assert.equal(offset,active.data.length);if(op===11)active.data=Buffer.concat([active.data,f.subarray(32,32+len)]);else{assert.equal(op,12);assert.equal(active.data.length,active.total);assert(crypto.createHash('sha256').update(active.data).digest().equals(active.hash));events.push('END '+active.target);}}
-  s=[0x31555042,session,seq,active.data.length,active.target===4?0:active.data.length,op===12?4:3,0,active.target===4&&op!==12?1:2];
+  s=[0x31555042,session,seq,active.data.length,active.data.length,op===12?4:3,0,2];
 }}
 };
 const storage=new Map(), localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
 const device={addEventListener:()=>{},gatt:{connected:true,connect:async()=>({getPrimaryService:async()=>({getCharacteristic:async uuid=>characteristics[parseInt(uuid.slice(6,8),16)]})})}};
 const context={document:{getElementById:el},navigator:{bluetooth:{requestDevice:async()=>device}},crypto:wc,Map,localStorage,TextEncoder,TextDecoder,DataView,Uint8Array,Uint32Array,Set,Date,Error,Promise,Number,Array,setTimeout:fn=>{fn();},clearTimeout:()=>{},window:{addEventListener:()=>{}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{await el('connect').onclick();const fit=el('ubootFit').files;el('ubootFit').files=[];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));el('ubootFit').files=fit;await el('start').onclick();assert.deepEqual(events,['ota','END 4','END 1','END 2','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
+(async()=>{await el('connect').onclick();await el('start').onclick();assert.deepEqual(events,['ota','END 1','END 2','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = subprocess.run(['node', '-e', script, str(Path(__file__).resolve().parents[1] / 'web/ota.js')], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

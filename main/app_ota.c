@@ -35,7 +35,7 @@ static SemaphoreHandle_t status_changed;
 static SemaphoreHandle_t local_operation;
 static app_ota_status_t status = {.magic = APP_OTA_MAGIC};
 static uint32_t assembled, total, target;
-static bool pending, requested, completed_image, completed_fit;
+static bool pending, requested, completed_image;
 static bool transaction_finished;
 static bool finishing;
 static volatile bool local_mode;
@@ -117,7 +117,6 @@ void app_ota_normal_boot(void)
     requested = false;
     local_mode = false;
     finishing = false;
-    completed_fit = false;
     queued = false;
     assembled = 0;
     status = (app_ota_status_t){.magic = APP_OTA_MAGIC};
@@ -237,9 +236,9 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
     if (f->op == 1 && !f->session && !f->seq && !f->status &&
         (!f->offset || (f->arg == 2 && f->offset == APP_OTA_FAST_CAP)) &&
         (f->arg == 1 || f->arg == 2) &&
-        (!requested || (f->arg == 1 && !completed_fit) || (f->arg == 2 && completed_fit))) {
+        (!requested || f->arg == 2 || status.stage == 0)) {
         protocol_mode = true;
-        status.stage = f->arg;
+        status.stage = f->arg == 2 ? 2 : 0;
         if (f->offset == APP_OTA_FAST_CAP) fast_capable = true;
     } else if (requested && protocol_mode && !queued && f->op == 4 && f->status &&
                f->session == status.session && f->seq == status.acknowledged_seq) {
@@ -257,14 +256,12 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
             queued = false;
             published = requested ? &idle_request : &idle;
         } else if (f->offset == consumed && f->arg >= status.durable && f->arg <= consumed &&
-                   (target != 4 || !f->arg) &&
-                   (q->op != 12 || target == 4 || target == 5 || f->arg == total)) {
+                   (q->op != 12 || target == 5 || f->arg == total)) {
             status.session = f->session;
             status.acknowledged_seq = f->seq;
             status.consumed = consumed;
             status.durable = f->arg;
             status.state = q->op == 12 ? 4 : 3;
-            if (q->op == 12 && target == 4) completed_fit = true;
             if (q->op == 12 && (target >= 1 && target <= 3)) completed_image = true;
             queued = false;
             published = requested ? &idle_request : &idle;
@@ -655,7 +652,7 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
             transaction_finished = false;
             finishing = false;
             status = (app_ota_status_t){.magic = APP_OTA_MAGIC, .stage = local ? APP_OTA_STAGE_BMC : 0};
-            queued = false; assembled = total = target = 0; completed_image = completed_fit = false;
+            queued = false; assembled = total = target = 0; completed_image = false;
             portEXIT_CRITICAL(&lock);
             app_ota_spi_reset();
             if (requested && !local) {

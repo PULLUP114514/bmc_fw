@@ -329,7 +329,7 @@ https://epnext.iccmc.cc/pair#v=1&mode=ble&id=001122334455&ticket=AAECAwQFBgcICQo
 ### 8.3 有线与无线并行就绪
 
 - **插 USB 线走有线刷写（`epntool flash`，兼容现有主机流程）**：
-  - **刷系统（`opensbi/boot/rootfs`）**：主机识别齿轮桥 `1a86:8010`，发送 USB 控制请求 `0x52`（`request_rescue_fel`）使 `uopbridge` 通过看门狗复位 D1s；因 C3 已被动预置 `serve_fel = true`，D1s BootROM 直接从 SPI0 读到 `fel_spl_image` 进入原生 FEL（`1f3a:efe8`）执行 DFU。只写系统时维护 U-Boot 直接经 UART3 发送 `EPASS-DFU-DONE`。组合更新先发送 `EPASS-DFU-NEXT` 恢复下一次正常启动，再跳到预装的 S 模式桥。外设完成回读后由主机通过桥请求重启。
+  - **刷系统（`opensbi/boot/rootfs`）**：主机识别齿轮桥 `1a86:8010`，发送 USB 控制请求 `0x52`（`request_rescue_fel`）使 `uopbridge` 通过看门狗复位 D1s；因 C3 已被动预置 `serve_fel = true`，D1s BootROM 直接从 SPI0 读到 `fel_spl_image` 进入原生 FEL（`1f3a:efe8`）执行 DFU。只写系统时 srgnboot 直接经 UART3 发送 `EPASS-DFU-DONE`。组合更新先发送 `EPASS-DFU-NEXT` 恢复下一次正常启动，再跳到预装的 M 模式桥。外设完成回读后由主机通过桥请求重启。
   - **刷外设（CH32 / C3 / 开机 Logo）**：CH32 直接走齿轮桥 SWIO；刷 C3 应用、bootloader 或 Logo 沿用既有 `flash_esp.py --connect-mode default-reset`，由 `uopbridge` 通过 R0.5 硬件引脚 `PE12`/`PE13`（CDC RTS/DTR → ESP `EN`/`BOOT`）在 `esptool` 连入时按需将 C3 拉入硬件 ROM 下载模式。
 - **走无线 BLE / Wi-Fi 救援（`epntool` / 手机管理器 / Web 控制台）**：
   - **已配对设备**：直接 `RESUME` 连入，可执行 `epntool ota-ble`、`epntool ota-wifi --ap`（此时 `MAINSYS` 供电已打开，C3 Wi-Fi 直接可用）、`info` 或 `boot`。
