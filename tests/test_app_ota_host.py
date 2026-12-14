@@ -11,7 +11,7 @@ class AppOtaHostTests(unittest.TestCase):
     def test_firmware_state_machine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("esp_err.h", "esp_attr.h", "esp_http_server.h", "sdkconfig.h", "nvs.h", "driver/gpio.h",
+            for name in ("esp_err.h", "esp_attr.h", "esp_timer.h", "esp_http_server.h", "sdkconfig.h", "nvs.h", "driver/gpio.h",
                          "freertos/FreeRTOS.h", "freertos/queue.h", "freertos/task.h", "freertos/semphr.h"):
                 p = root / name
                 p.parent.mkdir(parents=True, exist_ok=True)

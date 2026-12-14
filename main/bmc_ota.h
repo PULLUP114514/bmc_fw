@@ -15,5 +15,5 @@ bool bmc_ota_staged(void);
 bool bmc_ota_committed(void);
 
 /* The caller authenticates the request before dispatch. */
-esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch);
+esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch, uint8_t buffer[4096]);
 void bmc_ota_poll(void);

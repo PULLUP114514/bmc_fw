@@ -249,7 +249,7 @@ static esp_err_t info(httpd_req_t *req)
     return reply(req, "200 OK", json);
 }
 
-esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch)
+esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch, uint8_t buffer[4096])
 {
     if (req->method == HTTP_GET) return info(req);
     const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
@@ -275,7 +275,6 @@ esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch)
     if (bmc_debug_self_ota_begin() != ESP_OK)
         return reply(req, "409 Conflict", "{\"error\":\"busy\"}");
 
-    uint8_t *buffer = malloc(4096);
     bool staged = false, started = false;
     const char *failure = "{\"error\":\"ota_failed\"}";
     const char *status = "500 Internal Server Error";
@@ -316,7 +315,6 @@ esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch)
     }
     staged = true;
 done:
-    free(buffer);
     if (!staged) {
         if (started) bmc_ota_stage_abort();
         bmc_debug_self_ota_end();

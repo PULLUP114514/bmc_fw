@@ -6,6 +6,7 @@ void bmc_debug_self_ota_end(void) { unlock_calls++; busy=false; }
 bool bmc_link_session_valid(uint32_t epoch) { assert(epoch==42); return ++session_calls < expire_on_call; }
 esp_err_t bmc_wifi_apply(esp_err_t (*fn)(void *), void *arg) { return interlock_error ? ESP_FAIL : fn(arg); }
 
+static uint8_t scratch[4096];
 static uint8_t image[9000];
 static char digest[65];
 static httpd_req_t request;
@@ -30,7 +31,7 @@ static void reset(void)
 }
 static void failed(const char *message, unsigned aborts)
 {
-    assert(bmc_ota_http(&request,42)==ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
     assert(strstr(request.response,message));
     assert(boot_slot==&slots[0] && abort_calls==aborts && !restart_at);
     assert(!busy && unlock_calls==1);
@@ -40,24 +41,24 @@ int main(void)
 {
     reset(); request.method=HTTP_GET;
     strcpy(current_app.version,"v\"\\\n");
-    assert(bmc_ota_http(&request,42)==ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
     assert(strstr(request.response,"\"running_partition\":\"ota_0\""));
     assert(strstr(request.response,"v\\\"\\\\\\u000a"));
     assert(!begin_calls && !busy);
     reset(); digest[0]=0;
-    assert(bmc_ota_http(&request,42)==ESP_OK && strstr(request.response,"sha256_required"));
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"sha256_required"));
     assert(!begin_calls && !busy);
     reset(); digest[0]='z';
-    assert(bmc_ota_http(&request,42)==ESP_OK && strstr(request.response,"sha256_invalid"));
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"sha256_invalid"));
     assert(!begin_calls && !busy);
     reset(); busy=true;
-    assert(bmc_ota_http(&request,42)==ESP_OK && strstr(request.response,"busy"));
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"busy"));
     assert(!begin_calls && !unlock_calls && busy);
     reset(); request.content_len=1;
-    assert(bmc_ota_http(&request,42)==ESP_OK && strstr(request.response,"image_size"));
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"image_size"));
     assert(!begin_calls && !busy);
     reset();
-    assert(bmc_ota_http(&request,42)==ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
     assert(!strcmp(request.status,"200 OK") && strstr(request.response,"\"status\":\"staged\""));
     assert(begin_calls==1 && write_calls==4 && end_calls==1 && !abort_calls && !set_boot_calls);
     assert(written_bytes==sizeof(image) && hashed_bytes==sizeof(image));
@@ -71,7 +72,7 @@ int main(void)
     assert(bmc_ota_reboot() == ESP_OK);
     now=restart_at-1; bmc_ota_poll(); assert(!restart_calls);
     now++; bmc_ota_poll(); assert(restart_calls==1);
-    assert(bmc_ota_http(&request,42)==ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
     assert(strstr(request.response,"slot_unavailable") && begin_calls==1);
 
     reset(); interrupt_at=4500; failed("body_truncated",1); assert(!end_calls && !set_boot_calls);
@@ -80,17 +81,17 @@ int main(void)
     reset(); image[sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+offsetof(esp_app_desc_t,project_name)]^=1;
     failed("wrong_image",0); assert(!begin_calls && !set_boot_calls);
     reset(); request.content_len=slots[1].size+1;
-    assert(bmc_ota_http(&request,42)==ESP_OK && strstr(request.response,"image_size"));
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"image_size"));
     assert(!begin_calls && !busy && !set_boot_calls);
     reset(); expire_on_call=36; failed("expired",1); assert(!end_calls && !set_boot_calls);
     reset(); end_error=ESP_FAIL; failed("invalid_image",0); assert(end_calls==1 && !set_boot_calls);
     reset(); boot_error=ESP_FAIL;
-    assert(bmc_ota_http(&request,42)==ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
     assert(bmc_ota_commit()==ESP_FAIL && bmc_ota_staged() && !bmc_ota_committed());
     assert(bmc_ota_stage_abort()==ESP_OK && !bmc_ota_staged());
     reset(); write_error=ESP_FAIL; failed("ota_failed",1); assert(!end_calls && !set_boot_calls);
     reset(); send_error=ESP_FAIL;
-    assert(bmc_ota_http(&request,42)==ESP_FAIL);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_FAIL);
     assert(boot_slot==&slots[0] && !restart_at && busy && bmc_ota_staged());
 
     uint8_t hash[32]; memset(hash,0x12,sizeof(hash));

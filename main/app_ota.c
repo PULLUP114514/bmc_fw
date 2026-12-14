@@ -4,8 +4,13 @@
 #include "bmc_runtime.h"
 #include "bmc_ota.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_attr.h"
+#include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "esp_rom_crc.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -14,11 +19,17 @@
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static DMA_ATTR app_ota_frame_t idle, idle_request, outgoing[2];
-static app_ota_frame_t assembly;
+static app_ota_frame_t *assembly;
+static bool reserving_assembly;
 static const app_ota_frame_t *volatile published;
 static const app_ota_frame_t *volatile dma_active;
-typedef struct { uint32_t generation; bool local; app_ota_frame_t frame; } rx_item_t;
-static DRAM_ATTR rx_item_t rx_staging;
+typedef struct {
+    uint32_t generation;
+    bool local, invalid;
+    uint8_t header[offsetof(app_ota_frame_t, payload)];
+    uint32_t crc;
+} rx_item_t;
+_Static_assert(APP_OTA_PAYLOAD % sizeof(uint32_t) == 0, "word-aligned control padding");
 static QueueHandle_t incoming;
 static SemaphoreHandle_t status_changed;
 static SemaphoreHandle_t local_operation;
@@ -30,10 +41,47 @@ static bool finishing;
 static volatile bool local_mode;
 static volatile bool protocol_mode;
 static bool queued, ingress_busy;
+static bool http_leased;
+static uint32_t http_epoch;
 static enum { UPLOAD_NONE, UPLOAD_BLE, UPLOAD_HTTP } upload_owner;
 static const app_ota_frame_t *last_http;
 static const app_ota_frame_t *last_local;
 static uint32_t epoch;
+static bool fast_capable;
+static struct {
+    const app_ota_frame_t *frames;
+    app_ota_status_t before;
+    uint32_t first, last, end;
+    uint32_t original_crc[APP_OTA_FAST_MAX], wire_crc[APP_OTA_FAST_MAX];
+    bool pending;
+} fast;
+
+static esp_err_t reserve_assembly(void)
+{
+    portENTER_CRITICAL(&lock);
+    /* A concurrent normal boot must not free the staging area before the OTA command commits. */
+    reserving_assembly = true;
+    bool available = assembly != NULL;
+    portEXIT_CRITICAL(&lock);
+    if (available) return ESP_OK;
+    app_ota_frame_t *frame = malloc(sizeof(*frame));
+    portENTER_CRITICAL(&lock);
+    assembly = frame;
+    portEXIT_CRITICAL(&lock);
+    return frame ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static void release_unused_assembly(void)
+{
+    app_ota_frame_t *unused = NULL;
+    portENTER_CRITICAL(&lock);
+    if (!requested && !reserving_assembly && !ingress_busy && !http_leased) {
+        unused = assembly;
+        assembly = NULL;
+    }
+    portEXIT_CRITICAL(&lock);
+    free(unused);
+}
 
 static esp_err_t persist(bool value)
 {
@@ -56,6 +104,8 @@ void app_ota_spi_reset(void)
     upload_owner = UPLOAD_NONE;
     last_http = NULL;
     last_local = NULL;
+    fast_capable = false;
+    memset(&fast, 0, sizeof(fast));
     dma_active = NULL;
     published = requested ? &idle_request : &idle;
     portEXIT_CRITICAL(&lock);
@@ -73,6 +123,74 @@ void app_ota_normal_boot(void)
     status = (app_ota_status_t){.magic = APP_OTA_MAGIC};
     portEXIT_CRITICAL(&lock);
     app_ota_spi_reset();
+    release_unused_assembly();
+}
+
+static const app_ota_frame_t *IRAM_ATTR fast_frame(uint32_t seq)
+{
+    if (!fast.frames || seq < fast.first || seq > fast.last) return &idle_request;
+    const app_ota_frame_t *src = &fast.frames[seq - fast.first];
+    uint32_t crc = fast.wire_crc[seq - fast.first];
+    if (dma_active && dma_active->op == APP_OTA_FAST_DATA && dma_active->seq == seq &&
+        dma_active->session == src->session && dma_active->crc == crc) return dma_active;
+    app_ota_frame_t *dst = dma_active == &outgoing[0] ? &outgoing[1] : &outgoing[0];
+    memcpy(dst, src, sizeof(*dst));
+    dst->op = APP_OTA_FAST_DATA;
+    dst->arg = fast.first;
+    dst->status = fast.last;
+    dst->crc = crc;
+    return dst;
+}
+
+static const uint8_t *IRAM_ATTR fast_control(const app_ota_fast_control_t *cmd, size_t bits)
+{
+    bool short_frame = bits == sizeof(*cmd) * 8;
+    bool valid = short_frame || (cmd->magic == APP_OTA_FAST_FETCH && bits == APP_OTA_SIZE * 8) ||
+                 (cmd->magic == APP_OTA_FAST_POLL && bits == APP_OTA_SIZE * 8);
+    if (valid) {
+#ifdef ESP_PLATFORM
+        valid = esp_rom_crc32_le(0, (const uint8_t *)cmd, offsetof(app_ota_fast_control_t, crc)) == cmd->crc;
+#else
+        valid = app_ota_crc(cmd, offsetof(app_ota_fast_control_t, crc)) == cmd->crc;
+#endif
+    }
+    BaseType_t wake = pdFALSE;
+    bool notify = false;
+    portENTER_CRITICAL_ISR(&lock);
+    const app_ota_frame_t *next = &idle_request;
+    if (valid && protocol_mode && requested && fast_capable && cmd->session == status.session) {
+        if (cmd->magic == APP_OTA_FAST_POLL && !cmd->seq && !cmd->offset && !cmd->durable) {
+            next = fast.pending ? fast_frame(fast.first) : published;
+        } else if (fast.pending && cmd->magic == APP_OTA_FAST_FETCH && !cmd->durable &&
+                   fast.frames && cmd->seq >= fast.first && cmd->seq <= fast.last &&
+                   fast.frames[cmd->seq - fast.first].offset == cmd->offset) {
+            next = fast_frame(cmd->seq);
+        } else if (fast.pending && cmd->magic == APP_OTA_FAST_ACK && cmd->seq == fast.last &&
+                   cmd->offset == fast.end && cmd->durable >= status.durable &&
+                   cmd->durable <= cmd->offset && (target != 5 || !cmd->durable)) {
+            status.acknowledged_seq = cmd->seq;
+            status.consumed = cmd->offset;
+            status.durable = cmd->durable;
+            status.state = 3;
+            notify = true;
+        } else if (fast.pending && cmd->magic == APP_OTA_FAST_NACK &&
+                   cmd->seq >= fast.first && cmd->seq <= fast.last && cmd->durable) {
+            status.error = cmd->durable;
+            status.state = 5;
+            notify = true;
+        }
+        if (notify) {
+            fast.pending = false;
+            fast.frames = NULL;
+        }
+    }
+    dma_active = next;
+    portEXIT_CRITICAL_ISR(&lock);
+    if (notify) {
+        xSemaphoreGiveFromISR(status_changed, &wake);
+        if (wake) portYIELD_FROM_ISR();
+    }
+    return (const uint8_t *)next;
 }
 
 const uint8_t *IRAM_ATTR app_ota_spi_done(const uint8_t *rx, size_t bits)
@@ -84,17 +202,30 @@ const uint8_t *IRAM_ATTR app_ota_spi_done(const uint8_t *rx, size_t bits)
         protocol_mode = false;
         return NULL;
     }
+    if (bits >= sizeof(app_ota_fast_control_t) * 8) {
+        const app_ota_fast_control_t *cmd = (const app_ota_fast_control_t *)rx;
+        if (cmd->magic == APP_OTA_FAST_POLL || cmd->magic == APP_OTA_FAST_FETCH ||
+            cmd->magic == APP_OTA_FAST_ACK || cmd->magic == APP_OTA_FAST_NACK)
+            return fast_control(cmd, bits);
+    }
     if (bits == APP_OTA_SIZE * 8 && *(const uint32_t *)rx == APP_OTA_MAGIC) {
         BaseType_t wake = pdFALSE;
-        rx_staging.generation = epoch;
-        rx_staging.local = false;
-        memcpy(&rx_staging.frame, rx, APP_OTA_SIZE);
-        xQueueSendFromISR(incoming, &rx_staging, &wake);
+        const app_ota_frame_t *frame = (const app_ota_frame_t *)rx;
+        rx_item_t item = {.generation = epoch, .crc = frame->crc,
+                          .invalid = frame->length || frame->op < 1 || frame->op > 4};
+        memcpy(item.header, rx, sizeof(item.header));
+        /* The DMA buffer is rearmed after this ISR; only verified zero padding can be omitted. */
+        for (size_t i = 0; !item.invalid && i < APP_OTA_PAYLOAD; i += sizeof(uint32_t)) {
+            uint32_t word;
+            memcpy(&word, frame->payload + i, sizeof(word));
+            item.invalid = word != 0;
+        }
+        xQueueSendFromISR(incoming, &item, &wake);
         if (wake) portYIELD_FROM_ISR();
     }
     /* Only the task's fully validated HELLO changes the protocol mode. */
     if (!protocol_mode) return NULL;
-    dma_active = published;
+    dma_active = fast.pending ? fast_frame(fast.first) : published;
     return (const uint8_t *)dma_active;
 }
 
@@ -103,11 +234,13 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
     if (!app_ota_valid(f) || f->length || f->op < 1 || f->op > 4) return;
     portENTER_CRITICAL(&lock);
     if (generation != epoch || local_mode || finishing) { portEXIT_CRITICAL(&lock); return; }
-    if (f->op == 1 && !f->session && !f->seq && !f->offset && !f->status &&
+    if (f->op == 1 && !f->session && !f->seq && !f->status &&
+        (!f->offset || (f->arg == 2 && f->offset == APP_OTA_FAST_CAP)) &&
         (f->arg == 1 || f->arg == 2) &&
         (!requested || (f->arg == 1 && !completed_fit) || (f->arg == 2 && completed_fit))) {
         protocol_mode = true;
         status.stage = f->arg;
+        if (f->offset == APP_OTA_FAST_CAP) fast_capable = true;
     } else if (requested && protocol_mode && !queued && f->op == 4 && f->status &&
                f->session == status.session && f->seq == status.acknowledged_seq) {
         status.error = f->status;
@@ -125,7 +258,6 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
             published = requested ? &idle_request : &idle;
         } else if (f->offset == consumed && f->arg >= status.durable && f->arg <= consumed &&
                    (target != 4 || !f->arg) &&
-                   (target != 6 || q->op == 12 || !f->arg) &&
                    (q->op != 12 || target == 4 || target == 5 || f->arg == total)) {
             status.session = f->session;
             status.acknowledged_seq = f->seq;
@@ -133,21 +265,24 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
             status.durable = f->arg;
             status.state = q->op == 12 ? 4 : 3;
             if (q->op == 12 && target == 4) completed_fit = true;
-            if (q->op == 12 && ((target >= 1 && target <= 3) || target == 6)) completed_image = true;
+            if (q->op == 12 && (target >= 1 && target <= 3)) completed_image = true;
             queued = false;
             published = requested ? &idle_request : &idle;
         }
     }
     portEXIT_CRITICAL(&lock);
 }
-static void receive_local(const rx_item_t *item)
+static void receive_local(const rx_item_t *item, app_ota_frame_t *f)
 {
     xSemaphoreTake(local_operation, portMAX_DELAY);
     portENTER_CRITICAL(&lock);
-    bool current = item->generation == epoch && local_mode && requested && queued;
+    bool current = item->generation == epoch && local_mode && requested && queued &&
+                   last_local && last_local->crc == item->crc &&
+                   !memcmp(last_local, item->header, sizeof(item->header));
+    /* Reset can release the outgoing slot while flash operations are still running. */
+    if (current) *f = *last_local;
     portEXIT_CRITICAL(&lock);
     if (current) {
-        const app_ota_frame_t *f = &item->frame;
         esp_err_t err;
         if (f->op == 10) {
             uint32_t size;
@@ -179,8 +314,14 @@ static void receive_one(void)
 {
     rx_item_t item;
     if (xQueueReceive(incoming, &item, portMAX_DELAY) == pdTRUE) {
-        if (item.local) receive_local(&item);
-        else receive(&item.frame, item.generation);
+        app_ota_frame_t frame;
+        if (item.local) receive_local(&item, &frame);
+        else if (!item.invalid) {
+            memcpy(&frame, item.header, sizeof(item.header));
+            memset(frame.payload, 0, sizeof(frame.payload));
+            frame.crc = item.crc;
+            receive(&frame, item.generation);
+        }
         xSemaphoreGive(status_changed);
     }
 }
@@ -238,14 +379,13 @@ void app_ota_get_status(app_ota_status_t *out)
 static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t generation,
                                   uint32_t image_total, uint32_t image_target, bool http)
 {
-    bool valid = app_ota_upload_valid(&assembly, snapshot, image_total, image_target);
-    rx_item_t local_item;
+    bool valid = app_ota_upload_valid(assembly, snapshot, image_total, image_target);
     portENTER_CRITICAL(&lock);
     esp_err_t err = ESP_OK;
     if (!requested || finishing || queued || generation != epoch || status.stage != snapshot->stage)
         err = ESP_ERR_INVALID_STATE;
-    else if (local_mode && last_local && assembly.session == last_local->session && assembly.seq == last_local->seq) {
-        err = memcmp(&assembly, last_local, sizeof(assembly)) ? ESP_ERR_INVALID_ARG : ESP_OK;
+    else if (local_mode && last_local && assembly->session == last_local->session && assembly->seq == last_local->seq) {
+        err = memcmp(assembly, last_local, sizeof(*assembly)) ? ESP_ERR_INVALID_ARG : ESP_OK;
         assembled = 0;
         ingress_busy = false;
         portEXIT_CRITICAL(&lock);
@@ -254,8 +394,9 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
         err = ESP_ERR_INVALID_ARG;
     if (err == ESP_OK) {
         app_ota_frame_t *dst = dma_active == &outgoing[0] ? &outgoing[1] : &outgoing[0];
-        memcpy(dst, &assembly, sizeof(*dst));
+        memcpy(dst, assembly, sizeof(*dst));
         if (dst->op == 10) {
+            memset(&fast, 0, sizeof(fast));
             memcpy(&total, dst->payload, 4); memcpy(&target, dst->payload + 4, 4);
             status.session = dst->session;
             status.acknowledged_seq = status.consumed = status.durable = status.error = 0;
@@ -263,9 +404,8 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
         status.state = 2;
         queued = true;
         if (local_mode) {
-            local_item.generation = generation;
-            local_item.local = true;
-            local_item.frame = *dst;
+            rx_item_t local_item = {.generation = generation, .local = true, .crc = dst->crc};
+            memcpy(local_item.header, dst, sizeof(local_item.header));
             if (xQueueSend(incoming, &local_item, 0) != pdTRUE) {
                 queued = false;
                 status.state = 5;
@@ -278,6 +418,7 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
     assembled = 0;
     ingress_busy = false;
     portEXIT_CRITICAL(&lock);
+    release_unused_assembly();
     return err;
 }
 
@@ -288,7 +429,7 @@ esp_err_t app_ota_upload(const uint8_t *data, size_t len)
     memcpy(&offset, data, 4);
     portENTER_CRITICAL(&lock);
     if (!requested || finishing || !status.stage || queued || status.state == 5 ||
-        ingress_busy || upload_owner == UPLOAD_HTTP) {
+        http_leased || ingress_busy || upload_owner == UPLOAD_HTTP) {
         portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE;
     }
     if (offset == 0) assembled = 0;
@@ -296,7 +437,7 @@ esp_err_t app_ota_upload(const uint8_t *data, size_t len)
         portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_ARG;
     }
     upload_owner = UPLOAD_BLE;
-    memcpy((uint8_t *)&assembly + assembled, data + 4, len - 4);
+    memcpy((uint8_t *)assembly + assembled, data + 4, len - 4);
     assembled += len - 4;
     if (assembled != APP_OTA_SIZE) { portEXIT_CRITICAL(&lock); return ESP_OK; }
     ingress_busy = true;
@@ -306,14 +447,147 @@ esp_err_t app_ota_upload(const uint8_t *data, size_t len)
     return publish_assembly(&snapshot, generation, image_total, image_target, false);
 }
 
+esp_err_t app_ota_http_acquire(app_ota_frame_t **frame)
+{
+    if (!frame) return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&lock);
+    if (http_leased || ingress_busy || assembled || upload_owner == UPLOAD_BLE ||
+        !requested || finishing || !status.stage || status.state == 5) {
+        portEXIT_CRITICAL(&lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* A reset invalidates this lease's epoch; the reader still owns its bytes
+     * until the HTTP handler exits, including an aborted or truncated recv. */
+    http_leased = true;
+    http_epoch = epoch;
+    *frame = assembly;
+    portEXIT_CRITICAL(&lock);
+    return ESP_OK;
+}
+
+void app_ota_http_release(void)
+{
+    portENTER_CRITICAL(&lock);
+    http_leased = false;
+    portEXIT_CRITICAL(&lock);
+    release_unused_assembly();
+}
+
+static bool fast_ready(void)
+{
+    return fast_capable && requested && !local_mode && !finishing && status.stage == 2 &&
+           (target == 1 || target == 2 || target == 3 || target == 5);
+}
+
+bool app_ota_fast_available(void)
+{
+    portENTER_CRITICAL(&lock);
+    bool available = fast_ready();
+    portEXIT_CRITICAL(&lock);
+    return available;
+}
+
+esp_err_t app_ota_fast_submit(const app_ota_frame_t *frames, size_t count, app_ota_status_t *result)
+{
+    if (!frames || !count || count > APP_OTA_FAST_MAX || !result) return ESP_ERR_INVALID_ARG;
+    uint32_t first = frames->seq, last = first + count - 1;
+    if (!first || last < first) return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&lock);
+    if (!http_leased || http_epoch != epoch || !fast_ready() || queued || fast.frames ||
+        ingress_busy || assembled || upload_owner == UPLOAD_BLE || status.state == 5) {
+        portEXIT_CRITICAL(&lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool replay = fast.first == first && fast.before.session == frames->session;
+    app_ota_status_t before = replay ? fast.before : status;
+    uint32_t generation = epoch, image_total = total, image_target = target;
+    portEXIT_CRITICAL(&lock);
+
+    app_ota_status_t cursor = before;
+    uint32_t wire_crc[APP_OTA_FAST_MAX];
+    for (size_t i = 0; i < count; ++i) {
+        const app_ota_frame_t *f = &frames[i];
+        if (f->op != 11 || !app_ota_upload_valid(f, &cursor, image_total, image_target))
+            return ESP_ERR_INVALID_ARG;
+        wire_crc[i] = app_ota_fast_frame_crc(f, first, last);
+        cursor.acknowledged_seq = f->seq;
+        cursor.consumed += f->length;
+    }
+    portENTER_CRITICAL(&lock);
+    if (generation != epoch || !fast_ready() || status.error || queued ||
+        (fast.pending && !replay) || status.session != before.session) {
+        portEXIT_CRITICAL(&lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (replay) {
+        if (last != fast.last || cursor.consumed != fast.end) {
+            portEXIT_CRITICAL(&lock);
+            return ESP_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (frames[i].crc != fast.original_crc[i]) {
+                portEXIT_CRITICAL(&lock);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+        if (!fast.pending) {
+            *result = status;
+            bool current = status.state == 3 && status.acknowledged_seq == last;
+            portEXIT_CRITICAL(&lock);
+            return current ? ESP_OK : ESP_ERR_INVALID_STATE;
+        }
+    } else if (status.state != 3 || status.acknowledged_seq != before.acknowledged_seq ||
+               status.consumed != before.consumed) {
+        portEXIT_CRITICAL(&lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    fast.before = before;
+    fast.first = first;
+    fast.last = last;
+    fast.end = cursor.consumed;
+    for (size_t i = 0; i < count; ++i) {
+        fast.original_crc[i] = frames[i].crc;
+        fast.wire_crc[i] = wire_crc[i];
+    }
+    fast.frames = frames;
+    fast.pending = true;
+    upload_owner = UPLOAD_HTTP;
+    last_http = NULL;
+    status.state = 2;
+    portEXIT_CRITICAL(&lock);
+
+    int64_t deadline = esp_timer_get_time() + 30000000;
+    esp_err_t err;
+    for (;;) {
+        portENTER_CRITICAL(&lock);
+        *result = status;
+        if (epoch != generation) err = ESP_ERR_INVALID_STATE;
+        else if (status.error) err = ESP_FAIL;
+        else if (!fast.pending) err = ESP_OK;
+        else if (esp_timer_get_time() >= deadline) err = ESP_ERR_TIMEOUT;
+        else {
+            portEXIT_CRITICAL(&lock);
+            app_ota_wait_status(100);
+            continue;
+        }
+        /* A timed-out ACK can arrive after HTTP has released its input. Keep
+         * the sequence and checksums for reconciliation, never the caller's pointer. */
+        if (epoch == generation) fast.frames = NULL;
+        portEXIT_CRITICAL(&lock);
+        return err;
+    }
+}
+
 esp_err_t app_ota_submit_frame(const uint8_t *data, size_t len)
 {
     uint32_t session_id, sequence;
     if (!data || len != APP_OTA_SIZE) return ESP_ERR_INVALID_SIZE;
     memcpy(&session_id, data + 8, 4); memcpy(&sequence, data + 12, 4);
     portENTER_CRITICAL(&lock);
-    if (!requested || finishing || !status.stage || status.state == 5 || ingress_busy ||
-        upload_owner == UPLOAD_BLE || assembled) {
+    bool borrowed = data == (const uint8_t *)assembly;
+    if (!requested || finishing || !status.stage || status.state == 5 || ingress_busy || fast.pending ||
+        upload_owner == UPLOAD_BLE || assembled || borrowed != http_leased ||
+        (borrowed && http_epoch != epoch)) {
         portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE;
     }
     /* Keep the last published DMA frame for retries after a lost HTTP response. */
@@ -324,7 +598,7 @@ esp_err_t app_ota_submit_frame(const uint8_t *data, size_t len)
     }
     if (queued) { portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE; }
     ingress_busy = true;
-    memcpy(&assembly, data, len);
+    if (!borrowed) memcpy(assembly, data, len);
     app_ota_status_t snapshot = status;
     uint32_t generation = epoch, image_total = total, image_target = target;
     portEXIT_CRITICAL(&lock);
@@ -370,7 +644,8 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         bool unfinished_local = local_mode && requested && status.state != 4;
         portEXIT_CRITICAL(&lock);
         if (unfinished_local && !local && !aborting) return ESP_ERR_INVALID_STATE;
-        if (local || aborting) err = bmc_ota_stage_abort();
+        if (!aborting) err = reserve_assembly();
+        if (err == ESP_OK && (local || aborting)) err = bmc_ota_stage_abort();
         if (err == ESP_OK) err = spl_nand_hold();
         if (err == ESP_OK) err = persist(true);
         if (err == ESP_OK) {
@@ -385,10 +660,14 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
             app_ota_spi_reset();
             if (requested && !local) {
                 err = bmc_runtime_power_on();
-                if (err == ESP_OK) err = spl_nand_boot_slot(CONFIG_BMC_SPL_SLOT);
+                if (err == ESP_OK) err = spl_nand_boot(false);
             }
         }
     } else err = ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&lock);
+    reserving_assembly = false;
+    portEXIT_CRITICAL(&lock);
+    release_unused_assembly();
     snprintf(response, capacity, "%s: %s", cmd, esp_err_to_name(err));
     return err;
 }
