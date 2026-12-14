@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 enum {
-    BMC_KEY_BOOT_MS = 1000,
+    BMC_KEY_NO_SPLASH_MS = 1000,
     BMC_KEY_RESCUE_MS = 5000,
     BMC_KEY_DEBOUNCE_MS = 40,
 };

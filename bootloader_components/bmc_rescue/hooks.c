@@ -120,8 +120,9 @@ void bootloader_after_init(void)
     if (!cold && bmc_sleep_key_pending(state)) {
         if (reason != RESET_REASON_SYS_BROWN_OUT && reason != RESET_REASON_CORE_DEEP_SLEEP) {
             unsigned attempts = bmc_recovery_decode(*state);
+            unsigned d1s = bmc_recovery_decode_d1s(*state);
             if (attempts >= BMC_RECOVERY_FAILED_BOOTS) enter_rom_rescue();
-            else *state = bmc_recovery_encode(attempts + 1);
+            else *state = bmc_recovery_encode_pair(attempts + 1, d1s);
             bootloader_common_update_rtc_retain_mem(NULL, false);
         }
         return;
@@ -135,12 +136,13 @@ void bootloader_after_init(void)
     }
     bmc_sleep_retain(state, false);
     unsigned attempts = bmc_recovery_decode(*state);
+    unsigned d1s = bmc_recovery_decode_d1s(*state);
     /* A QON power cycle can bring the C3 back while the same key is still held. */
     if (attempts >= BMC_RECOVERY_FAILED_BOOTS ||
         (!cold && key_held_for_rescue()))
         enter_rom_rescue();
     if (attempts < BMC_RECOVERY_FAILED_BOOTS) ++attempts;
-    *state = bmc_recovery_encode(attempts);
+    *state = bmc_recovery_encode_pair(attempts, d1s);
     /* Establish IDF's CRC before its later boot bookkeeping can clear custom[]. */
     bootloader_common_update_rtc_retain_mem(NULL, false);
 }

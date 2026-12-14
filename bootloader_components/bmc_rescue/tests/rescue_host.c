@@ -134,5 +134,20 @@ int main(void)
     assert(bmc_recovery_boot_attempts() == 3);
     retained.custom[0] ^= 1;
     assert(bmc_recovery_boot_attempts() == 0);
-    puts("rescue host: CRC sentinel, boot bookkeeping, READY, released-key timing/bounce/deadline, automatic rescue bypass, GPIO, eFuse PASS");
+
+    /* Two-tier split: 3 D1s failures must not trigger C3 bootloader ROM rescue. */
+    registers[0] = 0;
+    retained.custom[0] = bmc_recovery_encode_pair(0, 3);
+    reset_reason = 12;
+    button_level = 1;
+    expect_normal_boot();
+    assert(bmc_recovery_boot_attempts() == 1);
+    assert(bmc_recovery_d1s_attempts() == 3);
+    bmc_recovery_mark_bmc_alive();
+    assert(bmc_recovery_boot_attempts() == 0 && bmc_recovery_d1s_attempts() == 3);
+    bmc_recovery_note_d1s_failure();
+    assert(bmc_recovery_d1s_attempts() == 4);
+    bmc_recovery_mark_app_ready();
+    assert(bmc_recovery_boot_attempts() == 0 && bmc_recovery_d1s_attempts() == 0);
+    puts("rescue host: CRC sentinel, boot bookkeeping, READY, released-key timing/bounce/deadline, automatic rescue bypass, GPIO, eFuse, two-tier counter PASS");
 }
