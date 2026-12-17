@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -49,6 +50,7 @@ class FileTests(unittest.TestCase):
         cls.app_command.write_text('#!/bin/sh\n[ "$1" = version ] || exit 2\nprintf \'APP_VERSION=test"version\\nCOMPILE_TIME=test\\\\date\\n\'\n')
         cls.app_command.chmod(0o755)
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                        '-DEPASS_TEST_VOLUME="."', '-DUPLOAD_TIMEOUT=2',
                         '-DEPASS_ASSETS_PATH="' + str(cls.capacity_assets) + '"',
                         '-DEPASSCTL_PATH="' + str(cls.reload_command) + '"',
                         '-DEPASS_APP_PATH="' + str(cls.app_command) + '"',
@@ -63,8 +65,11 @@ class FileTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        self.start_service()
+
+    def start_service(self):
         self.process = subprocess.Popen([str(self.binary), '--stdio'], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.root)
         self.serial = 0
 
     def tearDown(self):
@@ -97,6 +102,72 @@ class FileTests(unittest.TestCase):
     def result(self, packet):
         body = self.exchange(packet)
         return files.HEADER.unpack_from(body), body[32:]
+
+    def test_staged_upload(self):
+        paths = [self.root / folder / '.epass-upload-abc' for folder in ('a', 'b')]
+        stage = self.root / '.epass-upload'
+        target = paths[0].with_name('成品')
+        for i, path in enumerate(paths):
+            path.parent.mkdir()
+            self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+            self.assertEqual(self.result(self.request(11, path))[0][4], errno.EEXIST)
+            self.assertEqual(self.result(self.request(files.WRITE, path, count=1, data=bytes([i])))[0][4], 0)
+            self.assertFalse(path.exists())
+        self.assertEqual(len(list(stage.iterdir())), 2)
+        self.assertNotIn(b'.epass-upload', self.result(self.request(4, self.root, count=512))[1])
+        target.write_bytes(b'old')
+        dest = os.fsencode(target)
+        self.assertEqual(self.result(self.request(files.RENAME, paths[1], count=len(dest), data=dest))[0][4], errno.EINVAL)
+        self.assertEqual(target.read_bytes(), b'old')
+        self.assertEqual(self.result(self.request(files.READ, paths[0], count=1))[1], b'\0')
+        self.assertEqual(self.result(self.request(files.RENAME, paths[0], count=len(dest), data=dest))[0][4], 0)
+        self.assertEqual(target.read_bytes(), b'\0')
+        self.assertEqual(self.result(self.request(files.READ, paths[1], count=1))[1], b'\1')
+        self.assertEqual(self.result(self.request(files.REMOVE, paths[1]))[0][4], 0)
+        self.assertEqual(list(stage.iterdir()), [])
+
+    def test_staging_identity(self):
+        path = self.root / '.epass-upload-f'
+        stage = self.root / '.epass-upload'
+        user = self.root / 'other'
+        user.mkdir()
+        stage.symlink_to(user)
+        self.assertNotEqual(self.result(self.request(11, path))[0][4], 0)
+        self.assertEqual(list(user.iterdir()), [])
+        stage.unlink()
+        (user / stage.name).mkdir()
+        self.assertIn(b'.epass-upload', self.result(self.request(4, user, count=512))[1])
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        part, = stage.iterdir()
+        part.unlink()
+        part.write_bytes(b'replacement')
+        self.assertEqual(self.result(self.request(files.REMOVE, path))[0][4], errno.ESTALE)
+        self.assertEqual(part.read_bytes(), b'replacement')
+
+    def test_staging_recovery(self):
+        stage = self.root / '.epass-upload'
+        path = self.root / '.epass-upload-1'
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        self.process.kill()
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+        self.process.stderr.close()
+        self.assertEqual(len(list(stage.iterdir())), 1)
+        old = self.root / '.epass-upload-2'
+        old.write_bytes(b'old')
+        link = stage / 'part-0123456789abcdef'
+        link.symlink_to(old)
+        (stage / 'other').touch()
+        self.start_service()
+        self.assertEqual(self.result(self.request(11, old))[0][4], errno.EEXIST)
+        self.assertEqual(set(stage.iterdir()), {link, stage / 'other'})
+        self.assertEqual(old.read_bytes(), b'old')
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        time.sleep(2.1)
+        self.assertEqual(self.result(self.request(files.WRITE, path, count=1, data=b'x'))[0][4], errno.ENOENT)
+        self.assertFalse(path.exists())
+        self.assertEqual(set(stage.iterdir()), {link, stage / 'other'})
 
     def test_offset_io_errors_and_sparse_file(self):
         path = self.root / '中文.bin'
