@@ -1,66 +1,26 @@
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-typedef int esp_err_t;
-typedef int nvs_handle_t;
-typedef struct { const char *version, *idf_ver; } esp_app_desc_t;
-enum { ESP_OK, ESP_FAIL, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_SIZE, ESP_ERR_INVALID_ARG,
-       NVS_READONLY, NVS_READWRITE, ESP_MAC_BT, ESP_MAC_WIFI_STA };
-
-static char saved[2];
-static char saved_model[64];
-static esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
-{
-    assert(!strcmp(name, "bootinfo") && (mode == NVS_READONLY || mode == NVS_READWRITE));
-    *handle = 1;
-    return ESP_OK;
-}
-static esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *size)
-{
-    assert(h == 1);
-    if (!strcmp(key, "model")) {
-        if (!*saved_model) return ESP_ERR_NVS_NOT_FOUND;
-        if (*size <= strlen(saved_model)) return ESP_ERR_INVALID_SIZE;
-        strcpy(out, saved_model);
-        return ESP_OK;
-    }
-    if (strcmp(key, "verbose") || !saved[0]) return ESP_ERR_NVS_NOT_FOUND;
-    assert(*size >= sizeof(saved));
-    memcpy(out, saved, sizeof(saved));
-    return ESP_OK;
-}
-static esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *value)
-{
-    if (!strcmp(key, "model")) {
-        assert(h == 1 && strlen(value) <= 48);
-        strcpy(saved_model,value);
-        return ESP_OK;
-    }
-    assert(h == 1 && !strcmp(key, "verbose") && strlen(value) == 1);
-    strcpy(saved, value);
-    return ESP_OK;
-}
-static esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
-{
-    assert(h == 1 && !strcmp(key, "verbose"));
-    saved[0] = 0;
-    return ESP_OK;
-}
-static esp_err_t nvs_commit(nvs_handle_t h) { assert(h == 1); return ESP_OK; }
-static void nvs_close(nvs_handle_t h) { assert(h == 1); }
-static esp_err_t esp_read_mac(uint8_t *out, int kind)
-{
-    memset(out, kind, 6);
-    return ESP_OK;
-}
-static const esp_app_desc_t *esp_app_get_description(void)
-{
-    static const esp_app_desc_t app = {"host-test", "test"};
-    return &app;
-}
+#include "bootinfo_stub.h"
 #include "../main/bootinfo.c"
+
+static void CheckCharge(const char *extra, const char *expected)
+{
+    strcpy(saved_extra, extra);
+    assert(bootinfo_init() == ESP_OK);
+    char base[BOOTINFO_SIZE], text[BOOTINFO_SIZE], line[256];
+    memcpy(base, bootinfo_text, sizeof(base));
+    uint32_t original = bootinfo_sum, sum = 0, actual = 0;
+    unsigned opens = nvs_opens;
+    memset(text, 0xcc, sizeof(text));
+    assert(BootinfoBuildCharge(text, &sum) == ESP_OK);
+    snprintf(line, sizeof(line), "\nextracmd=%s\n", expected);
+    assert(strstr(text, line));
+    assert(!strcmp(strstr(text, "\nbmc_chip="), strstr(base, "\nbmc_chip=")));
+    assert(!memcmp(bootinfo_text, base, sizeof(base)) && original == bootinfo_sum);
+    assert(opens == nvs_opens && !strcmp(saved_extra, extra));
+    for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
+        actual += (uint32_t)(uint8_t)text[i] << (8 * (i % 4));
+    assert(actual == sum);
+    for (size_t i = strlen(text); i < sizeof(text); ++i) assert(!text[i]);
+}
 
 int main(void)
 {
@@ -102,5 +62,22 @@ int main(void)
     assert(bootinfo_set("verbose=10", response, sizeof(response)) == ESP_ERR_INVALID_ARG);
     assert(bootinfo_set("verbose=", response, sizeof(response)) == ESP_OK);
     assert(bootinfo_init() == ESP_OK && strstr(bootinfo_text, "\nverbose=1\n"));
+    CheckCharge("", "init=/sbin/charge-init");
+    CheckCharge("quiet", "quiet init=/sbin/charge-init");
+    CheckCharge("-- foo", "init=/sbin/charge-init -- foo");
+    CheckCharge("foo=\"a -- b\" init=/custom -- arg", "foo=\"a -- b\" init=/custom init=/sbin/charge-init -- arg");
+    CheckCharge("quiet   ", "quiet   init=/sbin/charge-init");
+    char extra[161], expected[200], text[BOOTINFO_SIZE];
+    memset(extra, 'x', sizeof(extra) - 1);
+    extra[160] = 0;
+    snprintf(expected, sizeof(expected), "%s init=/sbin/charge-init", extra);
+    CheckCharge(extra, expected);
+    uint32_t sum;
+    strcpy(saved_extra, "foo=\"unclosed");
+    assert(bootinfo_init() == ESP_OK && BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_ARG);
+    strcpy(saved_extra, "");
+    assert(bootinfo_init() == ESP_OK);
+    memset(bootinfo_text + strlen(bootinfo_text), 'a', BOOTINFO_SIZE - strlen(bootinfo_text) - 1);
+    assert(BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_SIZE);
     return 0;
 }

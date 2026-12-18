@@ -29,6 +29,57 @@ static esp_err_t read_setting(nvs_handle_t handle, const char *key, char *value,
     return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
+static uint32_t BootinfoSum(const char *text)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
+        sum += (uint32_t)(uint8_t)text[i] << (8 * (i % 4));
+    return sum;
+}
+
+esp_err_t BootinfoBuildCharge(char text[BOOTINFO_SIZE], uint32_t *sum)
+{
+    static const char field[] = "\nextracmd=";
+    static const char init[] = "init=/sbin/charge-init";
+    const char *nul = memchr(bootinfo_text, 0, BOOTINFO_SIZE);
+    if (!nul) return ESP_ERR_INVALID_SIZE;
+    const char *value = strstr(bootinfo_text, field);
+    if (!value) return ESP_ERR_INVALID_ARG;
+    value += sizeof(field) - 1;
+    const char *end = strchr(value, '\n');
+    if (!end) return ESP_ERR_INVALID_ARG;
+
+    /* Linux and srgnboot take the last init= before the first unquoted --. */
+    const char *pos = value;
+    while (pos < end) {
+        while (pos < end && (*pos == ' ' || *pos == '\t')) ++pos;
+        const char *token = pos;
+        bool quoted = false;
+        while (pos < end && (quoted || (*pos != ' ' && *pos != '\t'))) {
+            if (*pos == '"') quoted = !quoted;
+            ++pos;
+        }
+        if (quoted) return ESP_ERR_INVALID_ARG;
+        if (pos - token == 2 && !memcmp(token, "--", 2)) {
+            pos = token;
+            break;
+        }
+    }
+    bool lead = pos > value && pos[-1] != ' ' && pos[-1] != '\t';
+    bool trail = pos < end;
+    size_t extra = lead + sizeof(init) - 1 + trail;
+    if ((size_t)(nul - bootinfo_text) + extra >= BOOTINFO_SIZE) return ESP_ERR_INVALID_SIZE;
+    size_t n = pos - bootinfo_text;
+    memcpy(text, bootinfo_text, n);
+    if (lead) text[n++] = ' ';
+    memcpy(text + n, init, sizeof(init) - 1);
+    n += sizeof(init) - 1;
+    if (trail) text[n++] = ' ';
+    memcpy(text + n, pos, BOOTINFO_SIZE - n);
+    *sum = BootinfoSum(text);
+    return ESP_OK;
+}
+
 esp_err_t bootinfo_init(void)
 {
     char model[sizeof(boot_model)] = "", extra[161] = "", verbose[2] = "1";
@@ -69,9 +120,7 @@ esp_err_t bootinfo_init(void)
         app->app_elf_sha256[4], app->app_elf_sha256[5], app->app_elf_sha256[6], app->app_elf_sha256[7]);
     if (extra_len < 0 || (size_t)extra_len >= sizeof(bootinfo_text) - n) return ESP_ERR_INVALID_SIZE;
 #endif
-    bootinfo_sum = 0;
-    for (size_t i = 0; i < sizeof(bootinfo_text); ++i)
-        bootinfo_sum += (uint32_t)(uint8_t)bootinfo_text[i] << (8 * (i % 4));
+    bootinfo_sum = BootinfoSum(bootinfo_text);
     return ESP_OK;
 }
 

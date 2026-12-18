@@ -115,15 +115,40 @@ APP READY/epoch 和 Linux poweroff 协议不变。正常关机或五秒强制关
 OTA 未完成、BMC 自身升级及救援状态不自动入睡。
 
 APP_CORE_DIS/MAINSYS_DIS 保持高电平切断 APP 电源（旧板 GPIO18/19，R0.4 GPIO4/5）；APP_RESET 保持有效，跨域 SPI/UART/IRQ
-置为无上下拉输入并 hold。深睡期间 BLE 不可连接。关机后按下电源键立即开始给
+置为无上下拉输入并 hold。深睡期间 BLE 不可连接。纯电池供电时，关机后按下电源键立即开始给
 APP 上电并提供 SPL，跳过 BMC 的调试等待。srgnboot 打开开机图背光后通过 SPI
 通知 BMC，此时松手即可继续启动。BMC 在松键消抖完成时仍未收到通知就切断
 APP 电源并回到深睡。如果 srgnboot 报告无法显示开机图，则按满 1 秒可以松手。
 保持按压到 5 秒即进入统一齿轮救援态。纯电池供电时继续按住，QON 仍可按 BQ25601
 自身的 8–12 秒阈值触发硬复位。关机后尚未入睡也使用这套判定。
-GPIO2 充电中断只唤醒最小 I²C/充电维护路径，不启动 APP 或无线。
-GPIO2 持续为低时仅保留按键唤醒，加 60 秒定时重查；恢复为高后重新启用中断。
-充电配置核验失败则保持 APP 断电并重试；新的按键开机请求仍可重新启动 BMC。
+
+### 关机充电显示
+
+关机时 C3 记录 BQ25601 的外电状态。GPIO2 是充电中断，插线、拔线、充满和故障
+都可能触发。C3 读取 REG08 的 PG 位并排除 OTG，只有确认从无外电变为有外电时
+才自动给 D1s 上电。已经插线关机、同一根线持续供电、充满或定时擦身唤醒均不重复点亮。
+拔线后重新插入可再次点亮。GPIO2 持续为低且未启用擦身时保留 60 秒定时重查。
+未能核验充电状态时继续重试。冷上电、普通重启和系统运行中的插线不切换启动入口。
+
+充电时短按 GPIO0 电源键可重新查看电量。即使按键在 C3 应用启动前已松开，
+仍通过 GPIO 唤醒记录或已有的 RTC 按键标记识别短按。关机后尚未深睡时也检查
+外电和按键。已亮屏时由 D1s 的 `charge-init` 处理短按续时。持续按住电源键，
+Linux 在检测到按下满 1.5 秒后直接执行 `/preinit`，不复位 D1s。
+
+充电启动跳过调试等待和普通按键启动的松键取消判定。BMC 在本次 SPI NAND 首页的
+`extracmd` 中追加 `init=/sbin/charge-init`，已有 `--` 时插在它之前，并同步更新
+eGON 校验和。NVS、原始 bootinfo 和 Logo 分区保持原值。BootROM 读取备份副本时
+沿用本轮参数，进入运行期通信或下一次正常复位后恢复普通首页。FEL、未完成 OTA
+和启动失败救援保留原来的优先级。
+
+配套的 srgnboot 在充电启动时跳过 BIOS、Logo 和 C8 交接，保持背光关闭。
+`charge-init` 在首帧扫描后打开背光并发送 READY。显示 10 秒或确认拔线后，
+Linux 通过原有协议请求断电。若充电启动 30 秒仍没有 READY，C3 断电回睡，
+不自动重试普通开机。部署时先确认只读 rootfs 内有 `/sbin/charge-init` 和
+`/preinit`，BMC 应用使用的 `EPASS_SRGNBOOT_IMAGE` 必须包含 Buildroot 的
+`package/srgnboot/0001-srgnboot-keep-display-dark-for-charge-init.patch`。
+
+### 休眠与恢复
 
 bootloader 与应用共享 16 字节 custom RTC 区域：两层恢复计数（低 4 位记录 C3 自身早期崩溃，满 3 次由 bootloader 兜底进入 ESP ROM 下载；高 4 位记录 D1s 未达 `APP READY` 的连续启动失败，满 3 次由 BMC 应用进入统一齿轮救援态）、休眠标记及反码、
 每次启动的能力标记。充电维护唤醒不增加任何失败计数；真实开机重新
@@ -138,16 +163,18 @@ bootloader 与应用共享 16 字节 custom RTC 区域：两层恢复计数（�
 使用现有 ROM 烧录链路更新 bootloader 和确认过的应用槽位即可，不需要重分区
 或重置 otadata、SPL 分区。后续仅修改应用时可继续使用现有 OTA。
 
-主机验证：
+可在 BMC 项目根目录运行主机回归。指定 `EPASS_SRGNBOOT_IMAGE` 后，SPI 测试还会
+使用实际的首级文件验证普通与充电两种首页、Logo 校验和及备用副本。
 
 ```sh
 uv run --project tools python -m unittest discover -s tests -p 'test_*.py'
 python3 bootloader_components/bmc_rescue/tests/test_rescue.py
 ```
 
-实板验收需另行完成：20 次关机/按键开机、插拔与充满、长按不松手、已连接 BLE
-关机、救援入口；用示波器确认 APP_CORE_DIS/MAINSYS_DIS 和 APP 电源在充电唤醒期间无上电脉冲，
-检查跨域倒灌。比较电池侧原关机与深睡的稳态电流、唤醒峰值和平均电流。
+实板验收需覆盖关机插线首帧、充满后不反复亮屏、短按重亮、拔插重亮、长按进入正常
+系统且串口只有一次内核启动，以及纯电池开机、已连接 BLE 时关机和救援入口。
+用示波器确认仅维护充电状态时 APP 保持断电，亮屏超时后两条电源轨均关闭，并检查
+跨域倒灌。比较电池侧原关机与深睡的稳态电流、唤醒峰值和平均电流。
 固件构建和主机测试不代表这些实测已经通过。
 
 ## srgncity 平台与设备型号

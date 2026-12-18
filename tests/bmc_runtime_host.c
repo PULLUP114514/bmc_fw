@@ -50,6 +50,24 @@ void bmc_recovery_request_rescue(void) { rescue_requests++; }
 unsigned bmc_recovery_boot_attempts(void) { return 0; }
 static unsigned confirmed_boots;
 static uint64_t fake_key_age_ms;
+static unsigned charge_boots;
+static esp_err_t charge_error;
+static bool external_power, previous_power, maintenance;
+bool BmcDebugChargeAllowed(void) { return !maintenance && !ota_active && !fake_in_rescue; }
+void BmcSleepRecordPowerOff(void) { previous_power = external_power; }
+bool BmcSleepChargeRequested(bool key)
+{
+    bool inserted = external_power && !previous_power;
+    previous_power = external_power;
+    return inserted || (key && external_power);
+}
+esp_err_t SplNandBootCharge(void)
+{
+    assert(mainsys && !fake_core);
+    ++charge_boots;
+    bmc_runtime_reset();
+    return charge_error;
+}
 void bmc_sleep_mark_off(bool wait_release) { (void)wait_release; }
 void bmc_sleep_mark_awake(void) {}
 void bmc_sleep_start_key_boot(void) {}
@@ -106,6 +124,9 @@ static void fresh(void)
     ota_active = false;
     stop_error = hold_error = 0;
     cuts = holds = boots = 0;
+    charge_boots = 0;
+    charge_error = ESP_OK;
+    external_power = previous_power = maintenance = false;
     rescue_requests = confirmed_boots = 0;
     fake_us += 100000;
     assert(bmc_runtime_init() == ESP_OK);
@@ -511,6 +532,78 @@ static void test_wake_key(void)
         assert(confirmed_boots == (hold_ms == BMC_KEY_NO_SPLASH_MS));
         assert(cuts == (hold_ms < BMC_KEY_NO_SPLASH_MS));
     }
+    bmc_runtime_set_control(NULL);
+}
+
+static void PowerDown(void)
+{
+    transact(2, lifecycle.epoch);
+    transact(3, lifecycle.epoch);
+    advance(301);
+    advance(1);
+    assert(bmc_runtime_can_sleep() && !mainsys && fake_core);
+}
+
+static void TestChargeBoot(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    external_power = true;
+    advance(1000);
+    assert(!charge_boots && !boots); // plugging into a running system
+    PowerDown();
+    advance(1000);
+    assert(!charge_boots && cuts == 1);
+    press();
+    assert(charge_boots == 1 && !key_boot_active && !boots);
+    bmc_runtime_boot_seen();
+    advance(1);
+    send_control("boot-screen-unavailable", lifecycle.epoch);
+    assert(!response[5]);
+    release();
+    assert(mainsys && !fake_core && cuts == 1 && !confirmed_boots);
+    transact(2, lifecycle.epoch);
+    assert(lifecycle.armed && !charge_deadline_ms);
+    press();
+    advance(1600); // Linux handles the long press without another SPL boot
+    release();
+    advance(31000);
+    assert(charge_boots == 1 && !boots && cuts == 1 && lifecycle.armed);
+    PowerDown();
+    external_power = false;
+    advance(250);
+    external_power = true;
+    advance(250);
+    assert(mainsys && charge_boots == 2 && !boots);
+    bmc_runtime_boot_seen();
+    advance(1);
+    assert(charge_deadline_ms);
+    advance(30000);
+    assert(!mainsys && !boots && cuts == 3 && !rescue_requests);
+    advance(1000);
+    assert(charge_boots == 2 && bmc_runtime_can_sleep());
+
+    fresh();
+    PowerDown();
+    external_power = maintenance = true;
+    advance(500);
+    assert(!charge_boots);
+    maintenance = false;
+    ota_active = true;
+    advance(500);
+    assert(!charge_boots);
+    ota_active = false;
+    charge_error = ESP_FAIL;
+    advance(500);
+    assert(charge_boots == 1 && !boots && !mainsys && cuts == 2);
+    advance(500);
+    assert(charge_boots == 1);
+
+    fresh();
+    assert(BmcRuntimeBootCharge() == ESP_OK && charge_deadline_ms);
+    bmc_runtime_reset(); // explicit normal reset cancels the charge timeout
+    advance(31000);
+    assert(!charge_deadline_ms && mainsys && !cuts);
     bmc_runtime_set_control(NULL);
 }
 
@@ -1270,6 +1363,7 @@ int main(void)
     test_protected_rescue();
     test_usb_bridge_poweroff();
     test_wake_key();
+    TestChargeBoot();
     test_failed_cut();
     test_dma_and_queue();
     test_runtime_control();

@@ -52,6 +52,7 @@ static bool key_raw, key_stable;
 static unsigned key_edges;
 static uint64_t key_changed;
 static bool key_boot_active;
+static uint64_t charge_deadline_ms, next_cable_check_ms;
 static int64_t key_boot_pressed_at;
 static enum { KEY_BOOT_WAIT_SCREEN, KEY_BOOT_SCREEN_LIT, KEY_BOOT_NO_SPLASH } key_boot_screen;
 static bool rescue_tracking, rescue_key_released, rescue_key_pressed;
@@ -199,6 +200,7 @@ static int battery_tte(const bat_gauge_snapshot_t *snapshot, bool valid)
 
 void bmc_runtime_reset(void)
 {
+    charge_deadline_ms = 0;
     /* A lost commit/rollback reply can force a D1 watchdog restart. Let that
      * boot reach Linux at the default rate even if the SPI fault persists. */
     if (uart_attempted && !lifecycle.armed) uart_skip_until_ready = true;
@@ -405,6 +407,7 @@ static void receive(uint64_t now)
         /* A reset IRQ can invalidate this READY before its handler finishes. */
         portENTER_CRITICAL(&wire_lock);
         if (!boot_seen) {
+            charge_deadline_ms = 0;
             bmc_recovery_mark_app_ready();
             bmc_pm_boot(false);
         }
@@ -475,6 +478,7 @@ static void cut_power(bool forced)
         ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff cancelled", esp_err_to_name(err));
         return;
     }
+    BmcSleepRecordPowerOff();
     bmc_sleep_mark_off(key_raw);
     err = spl_nand_hold();
     /* Avoid back-powering the unpowered APP through idle-high signal pins. */
@@ -488,12 +492,40 @@ static void cut_power(bool forced)
         lifecycle.armed = false;
         lifecycle.released = false;
         lifecycle.shutdown_at = 0;
+        next_cable_check_ms = 0;
         ESP_LOGI(TAG, "APP powered off; waiting for key release before deep sleep");
     } else {
         bmc_sleep_mark_awake();
         bmc_runtime_power_on();
         ESP_LOGE(TAG, "power cut failed: %s; power restored for recovery", esp_err_to_name(err));
     }
+}
+
+bool BmcRuntimeChargePending(void)
+{
+    return charge_deadline_ms != 0;
+}
+
+esp_err_t BmcRuntimeBootCharge(void)
+{
+    /* A charge boot owns the rails until Linux requests poweroff. Releasing
+     * the wake key must not apply the ordinary boot-screen confirmation. */
+    key_boot_active = false;
+    bmc_sleep_mark_awake();
+    esp_err_t err = ESP_OK;
+    if (lifecycle.state == BMC_APP_OFF) {
+        err = bmc_runtime_power_on();
+        if (err == ESP_OK) app_ota_normal_boot();
+    }
+    if (err == ESP_OK) err = SplNandBootCharge();
+    if (err == ESP_OK) {
+        charge_deadline_ms = esp_timer_get_time() / 1000 + 30000;
+        ESP_LOGI(TAG, "charge-init boot; waiting for READY");
+    } else {
+        ESP_LOGE(TAG, "charge-init boot: %s", esp_err_to_name(err));
+        cut_power(false);
+    }
+    return err;
 }
 
 void bmc_runtime_resume_key_boot(void)
@@ -529,11 +561,22 @@ void bmc_runtime_poll(void)
     portENTER_CRITICAL(&wire_lock);
     bool rebooted = boot_seen;
     portEXIT_CRITICAL(&wire_lock);
-    if (rebooted) bmc_runtime_reset();
+    if (rebooted) {
+        /* The BootROM's SPI reset starts the new epoch, including the first
+         * reset of a charge boot. Keep its bounded wait for READY. */
+        uint64_t deadline = charge_deadline_ms;
+        bmc_runtime_reset();
+        charge_deadline_ms = deadline;
+    }
     uint64_t now = esp_timer_get_time() / 1000;
     if (uart_trial_until && now >= uart_trial_until) uart_declined = true;
     if (uart_declined && boot_uart_baud != UART_BOOT_DEFAULT) restore_boot_uart();
     receive(now);
+    if (charge_deadline_ms && now >= charge_deadline_ms && BmcDebugChargeAllowed()) {
+        ESP_LOGW(TAG, "charge-init READY timeout; returning to sleep");
+        cut_power(false);
+        return;
+    }
     bmc_files_allow(lifecycle.armed && lifecycle.state != BMC_APP_STOPPING &&
                     !app_ota_pending() && !fel_sequence);
     portENTER_CRITICAL(&wire_lock);
@@ -614,6 +657,16 @@ void bmc_runtime_poll(void)
     rescue_tracking = false;
     enum bmc_button_action action = key_boot_active ? poll_key_boot(now) :
         bmc_lifecycle_button(&lifecycle, key_stable, now);
+    /* Also cover the interval between cutting both rails and entering sleep. */
+    if (lifecycle.state == BMC_APP_OFF && lifecycle.released &&
+        (action == BMC_BUTTON_BOOT || (!key_raw && now >= next_cable_check_ms)) &&
+        BmcDebugChargeAllowed()) {
+        next_cable_check_ms = now + 200;
+        if (BmcSleepChargeRequested(action == BMC_BUTTON_BOOT)) {
+            (void)BmcRuntimeBootCharge();
+            return;
+        }
+    }
     if (action == BMC_BUTTON_RESCUE) {
 #ifdef EPASS_DISPLAY_RESCUE
         esp_err_t err = bmc_debug_key_rescue();
