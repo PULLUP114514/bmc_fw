@@ -148,6 +148,7 @@ srgnboot 识别 `charge=1` 后直接显示充电动画。该字段独立于 Linu
 `CHARGE_DONE`（SPI0 运行协议 op 9）。请求的第 4 号字为 epoch，第 5 至 511 号字
 均为零，沿用原有序号、CRC 和响应格式。C3 只在本轮充电显示阶段接受该命令，
 直接进入 STOPPING，留出 300 ms 回应后切断 D1s 电源。同一 epoch 重发不会推迟断电。
+在这 300 ms 内，即使 D1s 自行复位，C3 也会在新 epoch 保留 STOPPING 和原断电期限。
 该流程不置位 APP READY，保留启动失败计数。首级报告正常启动画面状态后，
 即使 Linux 尚未 READY，C3 也会拒绝该命令。正常系统仍使用 READY 和 POWEROFF。
 
