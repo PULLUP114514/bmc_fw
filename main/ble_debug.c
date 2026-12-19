@@ -1141,6 +1141,15 @@ esp_err_t ble_debug_stop(void)
     return result;
 }
 
+/* Notifications and ATT responses both start in MSYS_1. The total in
+ * use is an upper bound on busy MSYS_1 blocks. Stop feeding the bulk queue
+ * early so control traffic can still get buffers. send_history will retry. */
+static bool stream_has_room(void)
+{
+    int used = os_msys_count() - os_msys_num_free();
+    return used < (CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT + 1) / 2;
+}
+
 static esp_err_t publish(const uint8_t *data, size_t len, bool log)
 {
     if (!data && len) return ESP_ERR_INVALID_ARG;
@@ -1158,6 +1167,7 @@ static esp_err_t publish(const uint8_t *data, size_t len, bool log)
         size_t chunk = (size_t)(cur_mtu - 3 - BLE_SEC_AEAD_OVERHEAD);
         if (chunk > BLE_SEC_MAX_PLAINTEXT) chunk = BLE_SEC_MAX_PLAINTEXT;
         if (chunk > len) chunk = len;
+        if (!stream_has_room()) return ESP_ERR_NO_MEM;
         uint8_t sealed[PAYLOAD_MAX];
         size_t slen = 0;
         if (!ble_sec_seal(serial, chr_id, data, chunk, sealed, sizeof(sealed), &slen))

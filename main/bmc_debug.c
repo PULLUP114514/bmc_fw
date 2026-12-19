@@ -123,6 +123,12 @@ static void send_history(struct history *h, esp_err_t (*publish)(const uint8_t *
         }
         uint64_t cursor = h->cursor;
         uint64_t pending = h->head - cursor;
+        /* A full 256-byte read leaves 32 bytes at MTU 247. Combine a
+         * short tail with the next read; always flush it on the next poll. */
+        if (packet && pending < maximum) {
+            portEXIT_CRITICAL(&lock);
+            return;
+        }
         size_t n = pending > maximum ? maximum : (size_t)pending;
         size_t pos = (size_t)cursor & (h->capacity - 1);
         size_t first = n < h->capacity - pos ? n : h->capacity - pos;
@@ -158,6 +164,35 @@ static void resize_uart_history(uint8_t *next, size_t capacity)
     if (old != uart_history) free(old);
 }
 
+static bool expand_uart_history(void)
+{
+    const size_t capacity = 32768;
+    if (uart_log.data != uart_history) return true;
+    uint8_t *next = malloc(capacity);
+    if (!next) return false;
+    resize_uart_history(next, capacity);
+    return true;
+}
+
+/* A connected phone may stall for more than 4 KiB (82 ms at 500 kbaud).
+ * Use the boot buffer on demand for these bursts. Leave room for Wi-Fi and
+ * release it after the terminal drains or unsubscribes. */
+static void tune_uart_history(bool subscribed, bool wifi, bool received)
+{
+    static int64_t last_rx, retry_at;
+    int64_t now = esp_timer_get_time();
+    if (received) last_rx = now;
+    uint64_t pending = uart_log.head - uart_log.cursor;
+    if (uart_log.data != uart_history) {
+        if (!subscribed || ((wifi || now - last_rx >= 1000000) && pending <= sizeof(uart_history)))
+            resize_uart_history(uart_history, sizeof(uart_history));
+    } else if (subscribed && !wifi && pending >= sizeof(uart_history) / 4 && now >= retry_at) {
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 65536 ||
+            !expand_uart_history())
+            retry_at = now + 1000000;
+    }
+}
+
 void bmc_debug_uart_boot_finished(void)
 {
     release_uart_history = true;
@@ -173,14 +208,8 @@ void IRAM_ATTR bmc_debug_uart_brom_reset(void)
 
 esp_err_t bmc_debug_set_uart_baud(unsigned baud)
 {
-    /* The ~16 KiB Linux boot burst can outrun a connected BLE subscriber.
-     * Return the extra history to Wi-Fi once its pending tail fits again. */
-    if (baud == 500000 && uart_log.data == uart_history) {
-        const size_t capacity = 32768;
-        uint8_t *next = malloc(capacity);
-        if (!next) return ESP_ERR_NO_MEM;
-        resize_uart_history(next, capacity);
-    }
+    /* Reserve the full Linux boot burst even without a subscriber. */
+    if (baud == 500000 && !expand_uart_history()) return ESP_ERR_NO_MEM;
     release_uart_history = true;
     esp_err_t err = uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(30) + 1);
     if (err == ESP_OK) err = uart_set_baudrate(UART_NUM_0, baud);
@@ -799,12 +828,11 @@ static void debug_task(void *arg)
                                     rescue_mode || self_ota_active || app_ota_pending() ||
                                     bmc_link_active() || bmc_files_stream_session() != 0);
                 bmc_link_poll_owner(ble_debug_connection_id());
-                if (ble_debug_uart_subscribed()) send_history(&uart_log, ble_debug_publish_uart);
+                bool terminal = ble_debug_uart_subscribed();
+                if (terminal) send_history(&uart_log, ble_debug_publish_uart);
                 if (ble_debug_log_subscribed()) send_history(&bmc_log, ble_debug_publish_log);
-                if (release_uart_history && uart_log.data != uart_history &&
-                    (!ble_debug_uart_subscribed() ||
-                     uart_log.head - uart_log.cursor <= sizeof(uart_history)))
-                    resize_uart_history(uart_history, sizeof(uart_history));
+                if (release_uart_history && (terminal || uart_log.data != uart_history))
+                    tune_uart_history(terminal, bmc_link_active(), n > 0);
             }
             ESP_ERROR_CHECK(esp_task_wdt_reset_user(control_watchdog));
             xSemaphoreGive(control_lock);
