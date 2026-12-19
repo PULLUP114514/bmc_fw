@@ -1,7 +1,7 @@
 #include "bootinfo_stub.h"
 #include "../main/bootinfo.c"
 
-static void CheckCharge(const char *extra, const char *expected)
+static void CheckCharge(const char *extra)
 {
     strcpy(saved_extra, extra);
     assert(bootinfo_init() == ESP_OK);
@@ -11,15 +11,37 @@ static void CheckCharge(const char *extra, const char *expected)
     unsigned opens = nvs_opens;
     memset(text, 0xcc, sizeof(text));
     assert(BootinfoBuildCharge(text, &sum) == ESP_OK);
-    snprintf(line, sizeof(line), "\nextracmd=%s\n", expected);
+    snprintf(line, sizeof(line), "\nextracmd=%s\n", extra);
     assert(strstr(text, line));
-    assert(!strcmp(strstr(text, "\nbmc_chip="), strstr(base, "\nbmc_chip=")));
+    assert(!strstr(base, "\ncharge="));
+    assert(!memcmp(text, base, strlen(base)));
+    assert(!strcmp(text + strlen(base), "charge=1\n"));
     assert(!memcmp(bootinfo_text, base, sizeof(base)) && original == bootinfo_sum);
     assert(opens == nvs_opens && !strcmp(saved_extra, extra));
     for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
         actual += (uint32_t)(uint8_t)text[i] << (8 * (i % 4));
     assert(actual == sum);
     for (size_t i = strlen(text); i < sizeof(text); ++i) assert(!text[i]);
+}
+
+static void CheckChargeBounds(void)
+{
+    char text[BOOTINFO_SIZE];
+    uint32_t sum;
+    size_t n = BOOTINFO_SIZE - sizeof("charge=1\n");
+    memset(bootinfo_text, 'a', sizeof(bootinfo_text));
+    assert(BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_SIZE);
+    bootinfo_text[n] = '\n';
+    bootinfo_text[n + 1] = 0;
+    assert(BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_SIZE);
+    bootinfo_text[n] = 0;
+    assert(BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_SIZE); // separator needed
+    bootinfo_text[n - 1] = '\n';
+    assert(BootinfoBuildCharge(text, &sum) == ESP_OK);
+    assert(!memcmp(text, bootinfo_text, n) && !strcmp(text + n, "charge=1\n"));
+    bootinfo_text[n - 1] = 0;
+    assert(BootinfoBuildCharge(text, &sum) == ESP_OK);
+    assert(!strcmp(text + n - 1, "\ncharge=1\n"));
 }
 
 int main(void)
@@ -62,22 +84,18 @@ int main(void)
     assert(bootinfo_set("verbose=10", response, sizeof(response)) == ESP_ERR_INVALID_ARG);
     assert(bootinfo_set("verbose=", response, sizeof(response)) == ESP_OK);
     assert(bootinfo_init() == ESP_OK && strstr(bootinfo_text, "\nverbose=1\n"));
-    CheckCharge("", "init=/sbin/charge-init");
-    CheckCharge("quiet", "quiet init=/sbin/charge-init");
-    CheckCharge("-- foo", "init=/sbin/charge-init -- foo");
-    CheckCharge("foo=\"a -- b\" init=/custom -- arg", "foo=\"a -- b\" init=/custom init=/sbin/charge-init -- arg");
-    CheckCharge("quiet   ", "quiet   init=/sbin/charge-init");
-    char extra[161], expected[200], text[BOOTINFO_SIZE];
+    assert(bootinfo_set("charge=1", response, sizeof(response)) == ESP_ERR_INVALID_ARG);
+    assert(bootinfo_set("extracmd=quiet\ncharge=1", response, sizeof(response)) == ESP_ERR_INVALID_ARG);
+    CheckCharge("");
+    CheckCharge("quiet   ");
+    CheckCharge("-- foo");
+    CheckCharge("foo=\"a -- b\" init=/custom -- arg");
+    CheckCharge("foo=\"unclosed");
+    CheckCharge("charge=1");
+    char extra[161];
     memset(extra, 'x', sizeof(extra) - 1);
     extra[160] = 0;
-    snprintf(expected, sizeof(expected), "%s init=/sbin/charge-init", extra);
-    CheckCharge(extra, expected);
-    uint32_t sum;
-    strcpy(saved_extra, "foo=\"unclosed");
-    assert(bootinfo_init() == ESP_OK && BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_ARG);
-    strcpy(saved_extra, "");
-    assert(bootinfo_init() == ESP_OK);
-    memset(bootinfo_text + strlen(bootinfo_text), 'a', BOOTINFO_SIZE - strlen(bootinfo_text) - 1);
-    assert(BootinfoBuildCharge(text, &sum) == ESP_ERR_INVALID_SIZE);
+    CheckCharge(extra);
+    CheckChargeBounds();
     return 0;
 }

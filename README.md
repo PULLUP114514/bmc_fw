@@ -132,21 +132,32 @@ APP 电源并回到深睡。如果 srgnboot 报告无法显示开机图，则按
 
 充电时短按 GPIO0 电源键可重新查看电量。即使按键在 C3 应用启动前已松开，
 仍通过 GPIO 唤醒记录或已有的 RTC 按键标记识别短按。关机后尚未深睡时也检查
-外电和按键。已亮屏时由 D1s 的 `charge-init` 处理短按续时。持续按住电源键，
-Linux 在检测到按下满 1.5 秒后直接执行 `/preinit`，不复位 D1s。
+外电和按键。亮屏期间由 D1s 的 srgnboot 处理按键。短按松开后重新计时 10 秒，
+长按满 1.5 秒后，首级停止充电显示，按普通开机流程重新初始化面板，沿用本轮 epoch
+继续启动 Linux。C3 收到开机画面状态后，等本次按键松开再接受下一次长按。
 
-充电启动跳过调试等待和普通按键启动的松键取消判定。BMC 在本次 SPI NAND 首页的
-`extracmd` 中追加 `init=/sbin/charge-init`，已有 `--` 时插在它之前，并同步更新
-eGON 校验和。NVS、原始 bootinfo 和 Logo 分区保持原值。BootROM 读取备份副本时
-沿用本轮参数，进入运行期通信或下一次正常复位后恢复普通首页。FEL、未完成 OTA
-和启动失败救援保留原来的优先级。
+充电启动跳过调试等待和普通按键启动的松键取消判定。BMC 仅在本轮 SPI NAND
+首页的 BI01 槽（偏移 `0x80`，768 字节）内，在原 bootinfo 末尾追加独立一行
+`charge=1\n`，并同步更新 eGON 校验和。`extracmd` 原样保留，NVS、普通启动
+首页和 Logo 分区不变。BootROM 读取备份副本时沿用本轮标记，进入运行期通信
+或下一次正常复位后恢复普通首页。FEL、未完成 OTA 和启动失败救援保留原来的优先级。
 
-配套的 srgnboot 在充电启动时跳过 BIOS、Logo 和 C8 交接，保持背光关闭。
-`charge-init` 在首帧扫描后打开背光并发送 READY。显示 10 秒或确认拔线后，
-Linux 通过原有协议请求断电。若充电启动 30 秒仍没有 READY，C3 断电回睡，
-不自动重试普通开机。部署时先确认只读 rootfs 内有 `/sbin/charge-init` 和
-`/preinit`，BMC 应用使用的 `EPASS_SRGNBOOT_IMAGE` 必须包含 Buildroot 的
-`package/srgnboot/0001-srgnboot-keep-display-dark-for-charge-init.patch`。
+部署时将支持充电显示的 srgnboot 作为 `EPASS_SRGNBOOT_IMAGE` 嵌入 BMC 应用。
+srgnboot 识别 `charge=1` 后直接显示充电动画。该字段独立于 Linux 启动参数。
+显示超时或确认拔线后，首级先关屏，通过普通 GET 获取本轮 epoch，再发送
+`CHARGE_DONE`（SPI0 运行协议 op 9）。请求的第 4 号字为 epoch，第 5 至 511 号字
+均为零，沿用原有序号、CRC 和响应格式。C3 只在本轮充电显示阶段接受该命令，
+直接进入 STOPPING，留出 300 ms 回应后切断 D1s 电源。同一 epoch 重发不会推迟断电。
+该流程不置位 APP READY，保留启动失败计数。首级报告正常启动画面状态后，
+即使 Linux 尚未 READY，C3 也会拒绝该命令。正常系统仍使用 READY 和 POWEROFF。
+
+充电显示期间，srgnboot 每 250 ms 通过 SPI0 GET（op 1）读取电量，
+并在 `request[4]` 写入 `0x47524843`（小端 `CHRG`）作为心跳。仅在充电启动且
+仍在显示充电画面时，有效心跳才将等待期限延至当前时刻后 30 秒。普通 GET 和无效帧
+不续时。在充电显示阶段，等待期满且没有进入维护模式时，C3 断电回睡。
+首次收到本轮有效的 `boot-screen-lit` 或 `boot-screen-unavailable` 后，C3 撤销充电
+倒计时，开始普通开机的 30 秒 READY 等待。重复上报不会重新计时。
+只有主界面发出 READY 才确认启动成功。
 
 ### 休眠与恢复
 

@@ -587,6 +587,12 @@ bool BmcDebugChargeAllowed(void)
            !download_at && !rescue_mode && !fel_default;
 }
 
+/* Called once by the runtime under control_lock, before Linux sends READY. */
+void BmcDebugChargeHandoff(void)
+{
+    normal_boot_started_ms = esp_timer_get_time() / 1000;
+}
+
 bool bmc_debug_prepare_sleep(void)
 {
     if (!control_lock) return false;

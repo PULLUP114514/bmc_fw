@@ -319,12 +319,12 @@ static void CheckHead(unsigned copy, const uint8_t *expected)
 static void CheckChargeBoot(const uint8_t *stock, const uint8_t *combined,
                             const uint8_t *asset, const boot_logo_info_t *info)
 {
-    const char *tail = strstr(bootinfo_text, "-- test");
-    assert(tail);
+    assert(strstr(bootinfo_text, "\nextracmd=quiet init=/preinit -- test\n"));
+    assert(!strstr(bootinfo_text, "\ncharge="));
     char text[BOOTINFO_SIZE] = {0};
-    memcpy(text, bootinfo_text, tail - bootinfo_text);
-    strcat(text, "init=/sbin/charge-init ");
-    strcat(text, tail);
+    assert(strlen(bootinfo_text) + sizeof("charge=1\n") <= sizeof(text));
+    strcpy(text, bootinfo_text);
+    strcat(text, "charge=1\n");
     uint8_t charge[PAGE_SIZE], logo[PAGE_SIZE], reset[] = {0xff};
     ExpectedHead(charge, stock, text);
     ExpectedHead(logo, combined, text);
@@ -387,7 +387,7 @@ static void CheckChargeBoot(const uint8_t *stock, const uint8_t *combined,
 #endif
     memcpy(flash_data + SLOT_SIZE, flash_data, SLOT_SIZE);
     assert(SplNandBootCharge() == ESP_OK && spl_nand_boot_recovery() == ESP_OK);
-    assert(!strstr(recovery_bootinfo_text, "charge-init"));
+    assert(!strstr(recovery_bootinfo_text, "\ncharge="));
     uint8_t rescue[PAGE_SIZE];
     ExpectedHead(rescue, flash_data + SLOT_SIZE, recovery_bootinfo_text);
     CheckHead(0, rescue);

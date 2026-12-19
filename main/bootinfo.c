@@ -39,43 +39,19 @@ static uint32_t BootinfoSum(const char *text)
 
 esp_err_t BootinfoBuildCharge(char text[BOOTINFO_SIZE], uint32_t *sum)
 {
-    static const char field[] = "\nextracmd=";
-    static const char init[] = "init=/sbin/charge-init";
+    static const char marker[] = "charge=1\n";
     const char *nul = memchr(bootinfo_text, 0, BOOTINFO_SIZE);
     if (!nul) return ESP_ERR_INVALID_SIZE;
-    const char *value = strstr(bootinfo_text, field);
-    if (!value) return ESP_ERR_INVALID_ARG;
-    value += sizeof(field) - 1;
-    const char *end = strchr(value, '\n');
-    if (!end) return ESP_ERR_INVALID_ARG;
+    size_t n = nul - bootinfo_text;
+    if (!n) return ESP_ERR_INVALID_ARG;
+    bool separator = bootinfo_text[n - 1] != '\n';
+    if (n + separator + sizeof(marker) > BOOTINFO_SIZE) return ESP_ERR_INVALID_SIZE;
 
-    /* Linux and srgnboot take the last init= before the first unquoted --. */
-    const char *pos = value;
-    while (pos < end) {
-        while (pos < end && (*pos == ' ' || *pos == '\t')) ++pos;
-        const char *token = pos;
-        bool quoted = false;
-        while (pos < end && (quoted || (*pos != ' ' && *pos != '\t'))) {
-            if (*pos == '"') quoted = !quoted;
-            ++pos;
-        }
-        if (quoted) return ESP_ERR_INVALID_ARG;
-        if (pos - token == 2 && !memcmp(token, "--", 2)) {
-            pos = token;
-            break;
-        }
-    }
-    bool lead = pos > value && pos[-1] != ' ' && pos[-1] != '\t';
-    bool trail = pos < end;
-    size_t extra = lead + sizeof(init) - 1 + trail;
-    if ((size_t)(nul - bootinfo_text) + extra >= BOOTINFO_SIZE) return ESP_ERR_INVALID_SIZE;
-    size_t n = pos - bootinfo_text;
+    /* Only the transient first page carries this field. Preserve extracmd verbatim. */
+    memset(text, 0, BOOTINFO_SIZE);
     memcpy(text, bootinfo_text, n);
-    if (lead) text[n++] = ' ';
-    memcpy(text + n, init, sizeof(init) - 1);
-    n += sizeof(init) - 1;
-    if (trail) text[n++] = ' ';
-    memcpy(text + n, pos, BOOTINFO_SIZE - n);
+    if (separator) text[n++] = '\n';
+    memcpy(text + n, marker, sizeof(marker));
     *sum = BootinfoSum(text);
     return ESP_OK;
 }
