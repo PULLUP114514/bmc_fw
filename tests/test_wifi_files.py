@@ -14,8 +14,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('wifi_files', ROOT / 'epass_bmc/tools/wifi_files.py')
+BMC = Path(__file__).resolve().parents[1]
+WORKSPACE = BMC.parent.parent if BMC.parent.name == 'packages' else BMC.parent
+spec = importlib.util.spec_from_file_location('wifi_files', BMC / 'tools/wifi_files.py')
 files = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(files)
 
@@ -55,7 +56,7 @@ class FileTests(unittest.TestCase):
                         '-DEPASSCTL_PATH="' + str(cls.reload_command) + '"',
                         '-DEPASS_APP_PATH="' + str(cls.app_command) + '"',
                         '-DMENU_SOCKET="' + cls.menu_socket + '"',
-                        str(ROOT / 'buildroot-next/board/rhodesisland/epass-next/src/epnfiles.c'),
+                        str(WORKSPACE / 'buildroot-next/board/rhodesisland/epass-next/src/epnfiles.c'),
                         '-o', str(cls.binary)], check=True)
 
     @classmethod
@@ -168,6 +169,73 @@ class FileTests(unittest.TestCase):
         self.assertEqual(self.result(self.request(files.WRITE, path, count=1, data=b'x'))[0][4], errno.ENOENT)
         self.assertFalse(path.exists())
         self.assertEqual(set(stage.iterdir()), {link, stage / 'other'})
+
+    def test_staging_limit_and_cleanup(self):
+        paths = [self.root / f'.epass-upload-{i:x}' for i in range(17)]
+        for path in paths[:16]:
+            self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        self.assertEqual(self.result(self.request(11, paths[-1]))[0][4], errno.ENOSPC)
+        self.assertEqual(self.result(self.request(files.REMOVE, paths[0]))[0][4], 0)
+        self.assertEqual(self.result(self.request(11, paths[-1]))[0][4], 0)
+        self.assertEqual(self.result(self.request(files.WRITE, paths[0], count=1, data=b'x'))[0][4], errno.ENOENT)
+        self.assertFalse(paths[0].exists())
+        stage = self.root / '.epass-upload'
+        parts = list(stage.iterdir())
+        self.assertEqual(len(parts), 16)
+        for part in parts:
+            self.assertRegex(part.name, r'^part-[0-9a-f]{16}$')
+        self.process.stdin.close()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertEqual(list(stage.iterdir()), [])
+
+    def test_staging_replaced_parent_and_failure(self):
+        folder = self.root / 'folder'
+        folder.mkdir()
+        path = folder / '.epass-upload-1234'
+        dest = folder / 'dest'
+        target = os.fsencode(dest)
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        self.assertEqual(self.result(self.request(files.WRITE, path, count=3, data=b'abc'))[0][4], 0)
+        self.assertEqual(self.result(self.request(1, path))[0][4], 0)
+        dest.mkdir()
+        rename = self.request(files.RENAME, path, count=len(target), data=target)
+        self.assertNotEqual(self.result(rename)[0][4], 0)
+        self.assertEqual(self.result(self.request(files.READ, path, count=3))[1], b'abc')
+        folder.rename(self.root / 'previous')
+        folder.mkdir()
+        dest.write_bytes(b'untouched')
+        self.assertEqual(self.result(rename)[0][4], errno.ESTALE)
+        self.assertEqual(dest.read_bytes(), b'untouched')
+        self.assertEqual(self.result(self.request(files.REMOVE, path))[0][4], 0)
+        self.assertEqual(list((self.root / '.epass-upload').iterdir()), [])
+
+    def test_staging_names_and_timeout_refresh(self):
+        for suffix in ('', 'a' * 17, 'A', 'x1'):
+            path = self.root / ('.epass-upload-' + suffix)
+            self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+            self.assertTrue(path.is_file())
+        path = self.root / ('.epass-upload-' + 'a' * 16)
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        time.sleep(1.1)
+        self.assertEqual(self.result(self.request(files.WRITE, path, count=1, data=b'x'))[0][4], 0)
+        for _ in range(2):
+            time.sleep(1.1)
+            self.assertEqual(self.result(self.request(files.READ, path, count=1))[1], b'x')
+        self.assertEqual(self.result(self.request(files.REMOVE, path))[0][4], 0)
+
+    def test_staging_respects_user_entries(self):
+        marker = self.root / '.epass-upload'
+        marker.write_bytes(b'old')
+        path = self.root / '.epass-upload-f'
+        with self.subTest('existing file is not a staging directory'):
+            self.assertIn(b'.epass-upload', self.result(self.request(4, self.root, count=512))[1])
+            self.assertNotEqual(self.result(self.request(11, path))[0][4], 0)
+            self.assertEqual(marker.read_bytes(), b'old')
+        marker.unlink()
+        self.assertEqual(self.result(self.request(11, path))[0][4], 0)
+        with self.subTest('a logical file and folder cannot share a name'):
+            self.assertEqual(self.result(self.request(5, path))[0][4], errno.EEXIST)
+            self.assertFalse(path.exists())
 
     def test_offset_io_errors_and_sparse_file(self):
         path = self.root / '中文.bin'
