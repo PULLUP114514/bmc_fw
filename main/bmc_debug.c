@@ -105,26 +105,36 @@ static void replay(struct history *h)
 
 static void send_history(struct history *h, esp_err_t (*publish)(const uint8_t *, size_t))
 {
-    uint8_t bytes[244];
-    size_t maximum = ble_debug_mtu() > 3 ? ble_debug_mtu() - 3 : 20;
+    /* Advance the cursor after each accepted notification. A multi-packet
+     * publish may fail after its first packet is already on the air. */
+    uint8_t bytes[BLE_SEC_MAX_PLAINTEXT];
+    uint16_t mtu = ble_debug_mtu();
+    if (mtu <= 3 + BLE_SEC_AEAD_OVERHEAD) return;
+    size_t maximum = mtu - 3 - BLE_SEC_AEAD_OVERHEAD;
     if (maximum > sizeof(bytes)) maximum = sizeof(bytes);
-    portENTER_CRITICAL(&lock);
-    if (h->cursor < h->first) {
-        h->lost += h->first - h->cursor;
-        h->cursor = h->first;
-    }
-    uint64_t cursor = h->cursor;
-    size_t n = h->head - cursor;
-    if (n > maximum) n = maximum;
-    size_t pos = (size_t)cursor & (h->capacity - 1);
-    size_t first = n < h->capacity - pos ? n : h->capacity - pos;
-    memcpy(bytes, h->data + pos, first);
-    memcpy(bytes + first, h->data, n - first);
-    portEXIT_CRITICAL(&lock);
-    if (n && publish(bytes, n) == ESP_OK) {
+
+    /* One UART read can add 256 bytes. At the minimum supported MTU (128)
+     * three packets cover a full read; allow one extra to reduce backlog. */
+    for (unsigned packet = 0; packet < 4; ++packet) {
+        portENTER_CRITICAL(&lock);
+        if (h->cursor < h->first) {
+            h->lost += h->first - h->cursor;
+            h->cursor = h->first;
+        }
+        uint64_t cursor = h->cursor;
+        uint64_t pending = h->head - cursor;
+        size_t n = pending > maximum ? maximum : (size_t)pending;
+        size_t pos = (size_t)cursor & (h->capacity - 1);
+        size_t first = n < h->capacity - pos ? n : h->capacity - pos;
+        memcpy(bytes, h->data + pos, first);
+        memcpy(bytes + first, h->data, n - first);
+        portEXIT_CRITICAL(&lock);
+        if (!n || publish(bytes, n) != ESP_OK) return;
+
         portENTER_CRITICAL(&lock);
         if (h->cursor == cursor) h->cursor += n;
         portEXIT_CRITICAL(&lock);
+        if (pending == n) return;
     }
 }
 
