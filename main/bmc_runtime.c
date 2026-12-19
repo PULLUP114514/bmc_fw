@@ -604,9 +604,17 @@ void bmc_runtime_poll(void)
          * reset of a charge boot. Keep its charge heartbeat deadline. */
         uint64_t deadline = charge_deadline_ms;
         bool display = lifecycle.charge_display && deadline;
+        uint64_t cut_at = lifecycle.charge_display && lifecycle.state == BMC_APP_STOPPING
+            ? lifecycle.shutdown_at : 0;
         bmc_runtime_reset();
         charge_deadline_ms = deadline;
         lifecycle.charge_display = display;
+        /* CHARGE_DONE commits the power cut even if the ROM starts a new epoch. */
+        if (cut_at) {
+            lifecycle.state = BMC_APP_STOPPING;
+            lifecycle.charge_display = true;
+            lifecycle.shutdown_at = cut_at;
+        }
     }
     uint64_t now = esp_timer_get_time() / 1000;
     if (uart_trial_until && now >= uart_trial_until) uart_declined = true;

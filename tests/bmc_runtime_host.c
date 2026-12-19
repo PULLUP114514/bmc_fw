@@ -640,6 +640,23 @@ static void TestChargeDone(void)
     assert(!cuts && mainsys);
     advance(1);
     assert(cuts == 1 && !mainsys && lifecycle.state == BMC_APP_OFF);
+    fresh();
+    assert(BmcRuntimeBootCharge() == ESP_OK);
+    epoch = lifecycle.epoch;
+    transact(9, epoch);
+    assert(!response[5]);
+    deadline = lifecycle.shutdown_at;
+    advance(100);
+    bmc_runtime_boot_seen();
+    advance(1);
+    assert(lifecycle.epoch != epoch && lifecycle.state == BMC_APP_STOPPING);
+    assert(lifecycle.shutdown_at == deadline && !BmcRuntimeChargePending());
+    transact(2, lifecycle.epoch);
+    assert(response[5] == 2 && !lifecycle.armed);
+    advance((unsigned)(deadline - fake_us / 1000 - 1));
+    assert(!cuts && mainsys);
+    advance(1);
+    assert(cuts == 1 && !mainsys && lifecycle.state == BMC_APP_OFF);
     bmc_runtime_set_control(NULL);
 }
 
