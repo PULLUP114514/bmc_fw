@@ -18,10 +18,16 @@ async function trial(target, mode) {
     data[0] = 0xe9;
     element('target').value = String(target);
     element('file').files = [{size: data.length, arrayBuffer: async () => data.buffer}];
+    if (mode === 'combined') element('extraBoot').files = element('file').files;
     const commands = [];
     let last;
     async function fetch(path, options) {
         if (path === '/v1/capabilities') return new Response('{"ota_fast_batch":1}');
+        if (path === '/v1/bmc/firmware') {
+            child.stdin.write(mode === 'previous' && !last ? 'seed\n' : 'status\n');
+            last = JSON.parse((await replies.next()).value);
+            return new Response(JSON.stringify({staged: Boolean(last.staged), committed: Boolean(last.committed)}));
+        }
         const action = path === '/v1/control' ? options.body :
             path === '/v1/status' ? 'status' : 'wire ' + Buffer.from(options.body).toString('hex');
         child.stdin.write(action + '\n');
@@ -37,7 +43,7 @@ async function trial(target, mode) {
             element('abort').onclick();
         }
         if (path !== '/v1/control') return new Response(Buffer.from(last.status, 'hex'));
-        commands.push(action + (last.rc ? '(拒绝)' : ''));
+        commands.push(action.split(' ')[0] + (last.rc ? '(拒绝)' : ''));
         if (action === 'ota-finish' && mode !== 'normal') {
             assert.equal(last.rc, 0);
             assert.equal(last.pending, 0);
@@ -45,7 +51,8 @@ async function trial(target, mode) {
             element('abort').onclick();  // A queued click must also be harmless.
             if (mode === 'lost' || mode === 'stale') throw new Error('lost reply');
         }
-        return new Response(last.rc ? 'control_failed' : 'OK ' + action, {status: last.rc ? 409 : 200});
+        const reply = action === 'ota-bmc' ? 'ota-bmc: ESP_OK combine=1' : action;
+        return new Response(last.rc ? 'control_failed' : 'OK ' + reply, {status: last.rc ? 409 : 200});
     }
     try {
         script.runInNewContext({
@@ -58,7 +65,9 @@ async function trial(target, mode) {
         const bmc = target === 7;
         const early = mode === 'early';
         const query = mode === 'lost' || mode === 'stale';
-        assert.deepEqual(commands, [bmc ? 'ota-bmc' : 'ota', early ? 'ota-abort' : 'ota-finish',
+        assert.deepEqual(commands, [...(mode === 'previous' ? ['ota-abort'] : []),
+            bmc ? 'ota-bmc' : 'ota', ...(mode === 'combined' ? ['ota-combine'] : []),
+            early ? 'ota-abort' : 'ota-finish',
             ...(query ? ['ota-status'] : [])]);
         assert.equal(Boolean(last.pending), early);
         assert.equal(Boolean(last.finished), !early);
@@ -75,6 +84,8 @@ async function trial(target, mode) {
 }
 
 (async () => {
+    await trial(1, 'previous');
+    await trial(7, 'combined');
     for (const target of [1, 7]) for (const mode of ['normal', 'early', 'late', 'lost', 'stale'])
         await trial(target, mode);
 })().catch(error => { console.error(error); process.exitCode = 1; });

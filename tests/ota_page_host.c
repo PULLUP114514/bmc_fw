@@ -10,7 +10,9 @@ int main(void)
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\n")] = 0;
         int rc = ESP_OK;
-        if (!strncmp(line, "wire ", 5)) {
+        if (!strcmp(line, "seed")) {
+            stage_bmc_image(false);
+        } else if (!strncmp(line, "wire ", 5)) {
             app_ota_frame_t *f;
             assert(strlen(line + 5) == APP_OTA_SIZE * 2);
             assert(app_ota_http_acquire(&f) == ESP_OK);
@@ -31,7 +33,8 @@ int main(void)
             app_ota_http_release();
         } else if (strcmp(line, "status")) {
             rc = app_ota_command(line, response, sizeof(response));
-            if (!strcmp(line, "ota") && rc == ESP_OK) enter_updater();
+            if ((!strcmp(line, "ota") || !strncmp(line, "ota-combine ", 12)) && rc == ESP_OK) enter_updater();
+            if (!strcmp(line, "ota-bmc") && rc == ESP_OK) assert(strstr(response, "combine=1"));
         }
         if (!strcmp(line, "ota-status")) {
             puts(response);
@@ -40,7 +43,8 @@ int main(void)
         }
         app_ota_status_t s;
         app_ota_get_status(&s);
-        printf("{\"rc\":%d,\"pending\":%d,\"finished\":%d,\"committed\":%d,\"status\":\"",
+        printf("{\"staged\":%d,", staged_bmc);
+        printf("\"rc\":%d,\"pending\":%d,\"finished\":%d,\"committed\":%d,\"status\":\"",
                rc, mock_pending, transaction_finished, committed_bmc);
         for (size_t i = 0; i < sizeof(s); ++i) printf("%02x", ((uint8_t *)&s)[i]);
         puts("\"}");

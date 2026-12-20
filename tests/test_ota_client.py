@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import struct
 import unittest
@@ -188,10 +189,63 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     await ota.run(args)
                 transaction.assert_not_called()
 
+    async def test_previous_bmc_stage_is_never_inherited_by_nand_only(self):
+        for states, result in [([False, False], ['ota', 'ota-finish']),
+                               ([True, False, False], ['ota-abort', 'ota', 'ota-finish']),
+                               ([True, True], ['ota-abort']), ([False, True], ['ota'])]:
+            with self.subTest(states=states):
+                events = []
+                uploader = ota.Uploader(None)
+                async def control(command):
+                    if command == 'ota-status':
+                        return f'bmc_staged={int(states.pop(0))} bmc_committed=0'
+                    events.append(command)
+                uploader.control = control
+                uploader.wait_stage = AsyncMock()
+                uploader.upload = AsyncMock()
+                operation = ota.update_transaction(uploader, types.SimpleNamespace(boot=False), [(b'fit', 1)])
+                if 'ota-finish' in result:
+                    await operation
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await operation
+                self.assertEqual(events, result)
+                self.assertFalse(states)
+
+    async def test_combination_reply_binds_session_and_digest(self):
+        for capable in (False, True):
+            uploader = ota.HttpUploader('http://192.0.2.1', 'test')
+            self.addCleanup(uploader.close)
+            events = []
+            async def request(method, path, body=None):
+                self.assertEqual(path, '/v1/control')
+                events.append(body.decode())
+                return b'OK ota-bmc: ESP_OK combine=1' if capable else b'OK ota-bmc: ESP_OK'
+            uploader.request = request
+            uploader.upload = AsyncMock(return_value=99)
+            uploader.wait_stage = AsyncMock()
+            await ota.update_transaction(uploader, types.SimpleNamespace(boot=False),
+                                         [(b'bmc', 7), (b'boot', 1), (b'sbi', 3)])
+            command = 'ota-combine 00000063 5 ' + hashlib.sha256(b'bmc').hexdigest() if capable else 'ota'
+            self.assertEqual(events, ['ota-bmc', command, 'ota-finish'])
+
+    async def test_http_stage_flags_are_required(self):
+        uploader = ota.HttpUploader('http://192.0.2.1', 'test')
+        self.addCleanup(uploader.close)
+        for bad in (b'{}', b'{"staged":0,"committed":false}', b'{"staged":true,"committed":true}'):
+            uploader.request = AsyncMock(return_value=bad)
+            with self.assertRaises(RuntimeError):
+                await uploader.bmc_staged()
+        uploader.request = AsyncMock(return_value=b'{"staged":true,"committed":false}')
+        self.assertTrue(await uploader.bmc_staged())
+
     async def test_opensbi_only_transaction_success_and_failure(self):
         for fail in (False, True):
             events = []
             class Updater:
+                async def bmc_staged(self):
+                    return False
+
                 async def control(self, command):
                     events.append(command)
                 async def wait_stage(self, stage):
@@ -257,6 +311,9 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         class Updater:
+            async def bmc_staged(self):
+                return False
+
             def __init__(self, *args):
                 pass
 
@@ -364,7 +421,7 @@ const characteristics={
     else if(op===0x24){const peer=await wc.subtle.importKey('raw',hs.pkC,{name:'ECDH',namedCurve:'P-256'},false,[]);const z=new Uint8Array(await wc.subtle.deriveBits({name:'ECDH',public:peer},hs.kp.privateKey,256));const okm=await hkdf256(cat(hs.nc,hs.ns),z,cat(enc.encode('epass-ble-pair-v1'),new Uint8Array([hs.mode]),devMac,hs.pkC,hs.pkS),100);srvC2s=await wc.subtle.importKey('raw',okm.subarray(32,48),'AES-GCM',false,['decrypt']);srvS2c=await wc.subtle.importKey('raw',okm.subarray(48,64),'AES-GCM',false,['encrypt']);const kConf=okm.subarray(64,96);srvSalt=okm.subarray(96,100);const tagS=(await hmac256(kConf,cat(enc.encode('PAIR-S2C'),bondId,hs.nc,hs.ns))).subarray(0,16);emitAuth(cat(new Uint8Array([0x25,0]),bondId,tagS));}
   }
 },
-4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response='OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,2];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
+4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response=cmd==='ota-status'?'OK bmc_staged=0 bmc_committed=0':'OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,2];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
 7:{readValue:async()=>{const b=new ArrayBuffer(32),v=new DataView(b);s.forEach((n,i)=>v.setUint32(i*4,n,true));const out=await sealS2c(7,new Uint8Array(b));return new DataView(out.buffer,out.byteOffset,out.byteLength);}},
 6:{writeValueWithResponse:async fragment=>{
   const plain=await openC2s(6,fragment);
@@ -381,7 +438,7 @@ const storage=new Map(), localStorage={getItem:k=>storage.get(k)??null,setItem:(
 const device={addEventListener:()=>{},gatt:{connected:true,connect:async()=>({getPrimaryService:async()=>({getCharacteristic:async uuid=>characteristics[parseInt(uuid.slice(6,8),16)]})})}};
 const context={document:{getElementById:el},navigator:{bluetooth:{requestDevice:async()=>device}},crypto:wc,Map,localStorage,TextEncoder,TextDecoder,DataView,Uint8Array,Uint32Array,Set,Date,Error,Promise,Number,Array,setTimeout:fn=>{fn();},clearTimeout:()=>{},window:{addEventListener:()=>{}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{await el('connect').onclick();await el('start').onclick();assert.deepEqual(events,['ota','END 1','END 2','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
+(async()=>{await el('connect').onclick();await el('start').onclick();assert.deepEqual(events,['ota-status','ota','END 1','END 2','ota-status','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = subprocess.run(['node', '-e', script, str(Path(__file__).resolve().parents[1] / 'web/ota.js')], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

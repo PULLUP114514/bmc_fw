@@ -1369,13 +1369,15 @@ static esp_err_t api(httpd_req_t *req)
         return httpd_resp_send(req, (const char *)&status, sizeof(status));
     }
     if (!strcmp(req->uri, "/v1/control")) {
-        char command[32], response[256];
+        char command[88], response[256];
         if (!req->content_len || req->content_len >= sizeof(command))
             return error_reply(req, "400 Bad Request", "{\"error\":\"command_size\"}");
         size_t remaining = req->content_len;
         if (!receive_body(req, (uint8_t *)command, req->content_len, &remaining, epoch, "ctrl_rx")) return ESP_FAIL;
         command[req->content_len] = 0;
-        if (strlen(command) != req->content_len || (strcmp(command, "ota") && strcmp(command, "ota-finish") &&
+        bool combine = req->content_len == 87 && !strncmp(command, "ota-combine ", 12);
+        if (strlen(command) != req->content_len || (!combine && req->content_len >= 32) ||
+            (!combine && strcmp(command, "ota") && strcmp(command, "ota-finish") &&
             strcmp(command, "ota-bmc") && strcmp(command, "ota-reboot") && strcmp(command, "ota-status") &&
             strcmp(command, "ota-abort") && strcmp(command, "boot") && strcmp(command, "charger-status") &&
             strcmp(command, "charger-input 500") && strcmp(command, "charger-input 1000") &&

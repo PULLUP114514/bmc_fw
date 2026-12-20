@@ -86,6 +86,7 @@ static void stage_bmc_image(bool http)
 {
     char response[256];
     assert(app_ota_command("ota-bmc", response, sizeof(response)) == ESP_OK);
+    assert(strstr(response, "combine=1"));
     assert(status.stage==APP_OTA_STAGE_BMC && requested && pending && local_mode);
     assert(app_ota_command("ota-finish", response, sizeof(response)) != ESP_OK);
     assert(app_ota_command("ota-reboot", response, sizeof(response)) != ESP_OK);
@@ -586,17 +587,37 @@ int main(void)
         assert(app_ota_command("ota",msg,sizeof(msg))!=ESP_OK);
         assert(app_ota_command("ota-reboot",msg,sizeof(msg))==ESP_OK && bmc_reboots==1);
     }
+    staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
+    stage_bmc_image(false);
+    assert(app_ota_command("ota",msg,sizeof(msg)) != ESP_OK && staged_bmc);
+    assert(app_ota_command("ota-rescue",msg,sizeof(msg)) != ESP_OK && staged_bmc);
+    assert(app_ota_command("ota-abort",msg,sizeof(msg)) == ESP_OK && !staged_bmc);
+    transfer_nand(1, false);
+    assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK && !bmc_commits);
+    puts("FW-05: rejected implicit staged BMC, explicit abort + boot committed no BMC");
     for(unsigned fail=0;fail<2;fail++) {
         staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
         stage_bmc_image(false);
-        assert(app_ota_command("ota",msg,sizeof(msg))==ESP_OK && staged_bmc);
+        char combine[96];
+        snprintf(combine, sizeof(combine), "ota-combine %08x 5 %064x", 99, 0);
+        combine[19] = '2';
+        assert(app_ota_command(combine,msg,sizeof(msg)) != ESP_OK);
+        combine[19] = '3';
+        combine[86] = '1';
+        assert(app_ota_command(combine,msg,sizeof(msg)) != ESP_OK);
+        combine[86] = '0';
+        assert(app_ota_command(combine,msg,sizeof(msg)) == ESP_OK && staged_bmc);
         enter_updater();
         begin=(app_ota_frame_t){.op=10,.session=42,.seq=1,.length=40};
         size=3;dest=1;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
         upload(&begin);ack(1,0,0);
         data=(app_ota_frame_t){.op=11,.session=42,.seq=2,.length=3};upload(&data);ack(2,3,0);
         end=(app_ota_frame_t){.op=12,.session=42,.seq=3,.offset=3};upload(&end);ack(3,3,3);
-        begin.session=43;size=4;dest=3;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
+        assert(app_ota_command("ota-finish",msg,sizeof(msg)) != ESP_OK && !bmc_commits);
+        begin.session=43;
+        app_ota_seal(&begin);
+        assert(app_ota_submit_frame((uint8_t *)&begin, sizeof(begin)) != ESP_OK);
+        size=4;dest=3;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
         upload(&begin);
         app_ota_frame_t reply={.op=3,.session=43,.seq=1};app_ota_seal(&reply);receive(&reply,epoch);
         data=(app_ota_frame_t){.op=11,.session=43,.seq=2,.length=4};upload(&data);

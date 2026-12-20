@@ -239,6 +239,20 @@
     return session;
   }
 
+  async function bmcStaged() {
+    if(httpToken) {
+      const status=JSON.parse(new TextDecoder().decode(await request('/v1/bmc/firmware')));
+      if(typeof status?.staged!=='boolean' || status.committed!==false)
+        throw Error('BMC 已提交或暂存状态未知，请先核对设备状态');
+      return status.staged;
+    }
+    const fields=(await control('ota-status')).split(' ');
+    const staged=fields.filter(field=>field.startsWith('bmc_staged='));
+    if(!fields.includes('bmc_committed=0') || staged.length!==1 || !/^bmc_staged=[01]$/.test(staged[0]))
+      throw Error('BMC 已提交或暂存状态未知，请先核对设备状态');
+    return staged[0]==='bmc_staged=1';
+  }
+
   async function commit(session, bmc) {
     if(cancelled) throw Error('用户中止');
     abortable=false;
@@ -330,11 +344,34 @@
       const hex=Array.from(image.hash,b=>b.toString(16).padStart(2,'0')).join(''), expected=$('hash').value.trim().toLowerCase();
       if(expected && (!/^[0-9a-f]{64}$/.test(expected) || expected!==hex)) throw Error('预期 SHA256 与文件不符');
       notice(`SHA256 ${hex} · 正在进入更新模式`);
-      let session;
+      let session, nandCommand='ota';
+      if(!bmc && target!==5 && await bmcStaged()) {
+        notice('仅更新系统，正在清除上轮未提交的 BMC 暂存…');
+        await control('ota-abort');
+        if(await bmcStaged()) throw Error('上轮 BMC 暂存未清除，停止更新');
+      }
       abortable=true;
       controls();
-      if(bmc) {await control('ota-bmc');await stage(3);notice('正在写入 BMC 备用槽；END 后暂存，不切槽、不重启');session=await upload(bmc.image,7);}
-      if(others.length && !cancelled) {await control('ota');await stage(2);for(const entry of others) {notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);session=await upload(entry.image,entry.target);}}
+      if(bmc) {
+        const reply=await control('ota-bmc');
+        await stage(3);
+        notice('正在写入 BMC 备用槽，END 后暂存，不切槽、不重启');
+        session=await upload(bmc.image,7);
+        if(others.length && reply.split(' ').includes('combine=1')) {
+          const mask=others.reduce((bits,entry)=>bits | (1<<(entry.target-1)),0);
+          nandCommand=`ota-combine ${session.toString(16).padStart(8,'0')} ${mask} ${hexOf(bmc.image.hash)}`;
+        }
+      }
+      if(others.length && !cancelled) {
+        await control(nandCommand);
+        await stage(2);
+        for(const entry of others) {
+          notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);
+          session=await upload(entry.image,entry.target);
+        }
+      }
+      if(!cancelled && !bmc && target!==5 && await bmcStaged())
+        throw Error('设备出现本轮未选择的 BMC 暂存，停止提交');
       if(target!==5) await commit(session,Boolean(bmc)); else notice('END 已确认，传输及 SHA256 校验通过；未写入 NAND，保持更新模式。');
     } catch(e){notice(`更新未完成：${e.message}`);} finally{
       abortable=false;controls();
