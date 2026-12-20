@@ -1254,12 +1254,12 @@ static esp_err_t ack_records_locked(uint32_t ack_seq)
                 page->used_bytes = (uint16_t)remain;
                 page->rec_count -= acked_cnt;
                 page->crc32 = compute_page_crc(page);
-                if (esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE) == ESP_OK)
-                    (void)esp_partition_write(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page));
-                if (rtc_state.flash_records >= acked_cnt)
-                    rtc_state.flash_records -= acked_cnt;
-                else
-                    rtc_state.flash_records = 0;
+                uint16_t old_count;
+                if (!replace_page_locked(slot, rtc_state.flash_head_seq, page, &old_count)) {
+                    free(page);
+                    return ESP_FAIL;
+                }
+                rtc_state.flash_records -= acked_cnt;
                 break;
             }
         }

@@ -136,7 +136,11 @@ static esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *data, s
 static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k)
 {
     assert(h == NVS_READWRITE);
-    if (!strcmp(k, "page_undo")) { undo_size = 0; return ESP_OK; }
+    if (!strcmp(k, "page_undo")) {
+        if (fail_io('C')) return ESP_FAIL;
+        undo_size = 0;
+        return ESP_OK;
+    }
     if (!strcmp(k, "card")) { nvs_has_card = false; nvs_card_len = 0; return ESP_OK; }
     if (!strcmp(k, "blocked")) { nvs_has_blocked = false; nvs_blocked_len = 0; return ESP_OK; }
     return ESP_ERR_NVS_NOT_FOUND;
@@ -284,6 +288,38 @@ static void test_ack_read_errors(void)
     assert(!flash_fault && bmc_pass_unread_count() == 1);
     assert(bmc_pass_command("ble-pass-pop 2", reply, sizeof(reply)) == ESP_OK);
     assert(!bmc_pass_unread_count());
+}
+
+static void test_partial_ack(void)
+{
+    char reply[1024];
+    for (const char *f = "EWNC"; *f; ++f) {
+        two_on_flash();
+        flash_fault = *f;
+        assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_FAIL);
+        assert(!flash_fault && bmc_pass_unread_count() == 2);
+        pass_cold_boot();
+        assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+        assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_OK);
+            assert(bmc_pass_unread_count() == 1 && strstr(reply, "\"seq\":2"));
+        }
+        pass_cold_boot();
+        assert(bmc_pass_unread_count() == 1);
+    }
+    /* Power loss after erase with durable undo, followed by one failed restore. */
+    two_on_flash();
+    pass_undo_t undo = {.slot = 0};
+    memcpy(&undo.page, fake_flash, sizeof(undo.page));
+    assert(save_nvs_blob("page_undo", &undo, sizeof(undo)) == ESP_OK);
+    memset(fake_flash, 0xff, sizeof(undo.page));
+    flash_fault = 'W';
+    pass_cold_boot();
+    assert(undo_size && !flash_fault);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    assert(!undo_size && bmc_pass_unread_count() == 2);
+    assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
 }
 
 int main(void)
@@ -508,6 +544,7 @@ int main(void)
 
     test_ring_rotation();
     test_ack_read_errors();
+    test_partial_ack();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }
