@@ -51,6 +51,8 @@ unsigned bmc_recovery_boot_attempts(void) { return 0; }
 static unsigned confirmed_boots;
 static uint64_t fake_key_age_ms;
 static unsigned charge_boots, charge_handoffs;
+static unsigned boot_watches;
+void bmc_debug_watch_boot(void) { ++boot_watches; }
 void BmcDebugChargeHandoff(void) { ++charge_handoffs; }
 static esp_err_t charge_error;
 static bool external_power, previous_power, maintenance;
@@ -371,6 +373,7 @@ static void test_shutdown_and_reset(void)
 static void test_reset_during_ready(void)
 {
     fresh();
+    unsigned watches = boot_watches;
     unsigned notes = awake_notes, marks = ready_marks;
     uint32_t old_epoch = lifecycle.epoch;
     receive_hook = bmc_runtime_boot_seen;
@@ -381,6 +384,7 @@ static void test_reset_during_ready(void)
     assert(awake_notes == notes && ready_marks == marks);
     advance(20);
     assert(lifecycle.epoch != old_epoch && !file_allowed && !bmc_runtime_app_ready());
+    assert(boot_watches == watches + 1);
     transact(2, lifecycle.epoch);
     assert(!boot_performance && file_allowed && bmc_runtime_app_ready());
     unsigned previous_marks = ready_marks;
@@ -391,8 +395,12 @@ static void test_reset_during_ready(void)
     assert(response[5] == 1 && !file_allowed && !bmc_runtime_app_ready());
     advance(20);
     assert(!lifecycle.armed && boot_performance);
+    assert(boot_watches == watches + 2);
     transact(2, lifecycle.epoch);
     assert(lifecycle.armed && !boot_performance && ready_marks == previous_marks + 1);
+    bmc_runtime_boot_seen();
+    advance(1);
+    assert(boot_watches == watches + 3 && !bmc_runtime_app_ready());
 }
 
 static void test_button(void)
@@ -729,8 +737,10 @@ static void TestChargeBoot(void)
     assert(!charge_boots && cuts == 1);
     press();
     assert(charge_boots == 1 && !key_boot_active && !boots);
+    unsigned watches = boot_watches;
     bmc_runtime_boot_seen();
     advance(1);
+    assert(BmcRuntimeChargePending() && boot_watches == watches);
     release();
     assert(mainsys && !fake_core && cuts == 1 && !confirmed_boots);
     press();

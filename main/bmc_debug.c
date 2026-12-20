@@ -635,6 +635,15 @@ void BmcDebugChargeHandoff(void)
     normal_boot_started_ms = esp_timer_get_time() / 1000;
 }
 
+/* Under control_lock. Repeated ROM resets must not postpone a running timeout. */
+void bmc_debug_watch_boot(void)
+{
+    if (!normal_boot_started_ms && boot_decided && !held && !sleep_preparing &&
+        !rescue_mode && !download_at && !spl_nand_is_fel() && !app_ota_pending() &&
+        !self_ota_active)
+        normal_boot_started_ms = esp_timer_get_time() / 1000;
+}
+
 bool bmc_debug_prepare_sleep(void)
 {
     if (!control_lock) return false;

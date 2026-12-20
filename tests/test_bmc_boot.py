@@ -21,6 +21,8 @@ class BootHostTests(unittest.TestCase):
                 recovery[recovery.index("void bmc_recovery_mark_app_ready("):
                          recovery.index("void bmc_recovery_request_rescue(")] +
                 hook[hook.index("void bootloader_after_init("):] +
+                debug[debug.index("void bmc_debug_watch_boot("):
+                      debug.index("bool bmc_debug_prepare_sleep(")] +
                 runtime[runtime.index("static enum bmc_button_action poll_key_boot("):
                         runtime.index("void bmc_runtime_poll(")] +
                 "static void poll_ready(bool app_ready) {\n" +

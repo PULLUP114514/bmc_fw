@@ -617,6 +617,9 @@ void bmc_runtime_poll(void)
             lifecycle.state = BMC_APP_STOPPING;
             lifecycle.charge_display = true;
             lifecycle.shutdown_at = cut_at;
+        } else if (!deadline) {
+            /* A standalone D1s reset after READY has no GPIO boot command. */
+            bmc_debug_watch_boot();
         }
     }
     uint64_t now = esp_timer_get_time() / 1000;
@@ -737,6 +740,7 @@ void bmc_runtime_poll(void)
         if (err == ESP_OK) {
             app_ota_normal_boot();
             err = spl_nand_boot(false);
+            if (err == ESP_OK) bmc_debug_watch_boot();
         }
         ESP_LOGI(TAG, "power button boot: %s", esp_err_to_name(err));
     } else if (action == BMC_BUTTON_CUT ||

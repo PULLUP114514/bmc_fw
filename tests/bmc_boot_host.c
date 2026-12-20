@@ -17,6 +17,7 @@ static int64_t normal_boot_started_ms;
 static bool boot_decided, held, fel_default;
 static int64_t clock_ms = 5000, key_boot_pressed_at;
 static bool key_boot_active, key_stable, key_raw, self_ota_active, rescue_mode;
+static bool sleep_preparing, download_at, in_fel, app_pending;
 static uint64_t key_changed;
 static enum { KEY_BOOT_WAIT_SCREEN, KEY_BOOT_SCREEN_LIT, KEY_BOOT_NO_SPLASH } key_boot_screen;
 static struct bmc_lifecycle lifecycle;
@@ -45,7 +46,7 @@ static int boots, rescues;
 #define bmc_sleep_mark_awake() bmc_sleep_retain(rtc.custom, false)
 #define BmcRuntimeChargePending() false
 #define bmc_runtime_can_sleep() false
-#define spl_nand_is_fel() false
+#define spl_nand_is_fel() in_fel
 #define esp_task_wdt_reset() ESP_OK
 #define xSemaphoreTake(...) ((void)0)
 #define xSemaphoreGive(...) ((void)0)
@@ -79,7 +80,7 @@ static int boots, rescues;
 #define bmc_runtime_resume_key_boot() ((void)0)
 #define xTaskCreate(...) (tasks++, !task_error)
 #define pdPASS 1
-#define app_ota_pending() false
+#define app_ota_pending() app_pending
 #define spl_nand_enter_fel() (fel_calls++, ESP_OK)
 #define BmcRuntimeBootCharge() start_error
 #define spl_nand_boot(...) (++boots, start_error)
@@ -163,6 +164,25 @@ int main(void)
         printf("key-up ready=%d timeouts=%u retries=%d rescue=%d\n", ready,
                bmc_recovery_d1s_attempts(), boots, rescues);
     }
+    assert(!normal_boot_started_ms && boot_decided);
+    bool *inhibited[] = { &held, &sleep_preparing, &rescue_mode, &download_at,
+                          &in_fel, &app_pending, &self_ota_active };
+    for (unsigned n = 0; n < sizeof(inhibited) / sizeof(*inhibited); ++n) {
+        *inhibited[n] = true;
+        bmc_debug_watch_boot();
+        assert(!normal_boot_started_ms);
+        *inhibited[n] = false;
+    }
+    bmc_debug_watch_boot();
+    assert(normal_boot_started_ms == clock_ms);
+    clock_ms += 29999;
+    bmc_debug_watch_boot();
+    poll_ready(false);
+    assert(!boots && !bmc_recovery_d1s_attempts());
+    ++clock_ms;
+    poll_ready(false);
+    assert(boots == 1 && bmc_recovery_d1s_attempts() == 1);
+    printf("D1s reset after READY: timeout=30000ms retry=%d\n", boots);
     prepare_error = 88;
     restarts = 0;
     assert(attempt(BMC_BOOT_DEFAULT) == 88 && !restarts && fel_calls == 1);
