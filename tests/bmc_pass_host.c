@@ -65,10 +65,11 @@ static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *out)
 }
 static void nvs_close(nvs_handle_t h) { (void)h; }
 static esp_err_t nvs_commit(nvs_handle_t h) { assert(h == NVS_READWRITE); ++nvs_write_commits; return ESP_OK; }
-static uint8_t saved_flight;
+static uint8_t saved_flight, pending_clear;
 static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 {
     (void)h;
+    if (!strcmp(k, "pending_clear")) { *v = pending_clear; return ESP_OK; }
     if (!strcmp(k, "flight")) { *v = saved_flight; return ESP_OK; }
     if (!strcmp(k, "activation")) { *v = nvs_activation; return ESP_OK; }
     if (!strcmp(k, "mode") && nvs_has_mode) { *v = nvs_mode_val; return ESP_OK; }
@@ -76,6 +77,7 @@ static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 }
 static esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v)
 {
+    if (!strcmp(k, "pending_clear")) { pending_clear = v; return ESP_OK; }
     if (!strcmp(k, "flight")) { saved_flight = v; return ESP_OK; }
     if (!strcmp(k, "activation")) {
         if (fail_activation_write) return ESP_FAIL;
@@ -387,6 +389,25 @@ static void test_card_owner(void)
     assert(!memcmp(rtc_state.own_frame, a, sizeof(a)));
 }
 
+static void test_clear_retry(void)
+{
+    char reply[1024];
+    for (int reboot = 0; reboot <= 1; ++reboot) {
+        two_on_flash();
+        assert(add_peer(3, 180) && spill_arena_to_flash_locked());
+        rtc_seal();
+        flash_fault = 'E';
+        assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) != ESP_OK);
+        assert(!flash_fault && pending_clear);
+        assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) != ESP_OK);
+        if (reboot) pass_cold_boot();
+        else assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+        assert(!pending_clear && bmc_pass_unread_count() == 0);
+        pass_cold_boot();
+        assert(!bmc_pass_unread_count() && bmc_pass_is_configured());
+    }
+}
+
 int main(void)
 {
     memset(fake_flash, 0xff, sizeof(fake_flash));
@@ -612,6 +633,7 @@ int main(void)
     test_partial_ack();
     test_pop_gap();
     test_card_owner();
+    test_clear_retry();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }

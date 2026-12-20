@@ -76,6 +76,7 @@ typedef struct {
     uint8_t  activation;
     uint16_t own_len;
     uint16_t arena_used;
+    uint8_t  pending_clear;  /* former padding, retained across deep sleep */
     uint32_t arena_records;
     uint32_t flash_records;
     uint32_t pocket_elapsed_ms;
@@ -491,6 +492,7 @@ static void load_nvs_config(void)
     nvs_handle_t nvs;
     if (nvs_open("ble_pass", NVS_READONLY, &nvs) != ESP_OK) return;
 
+    (void)nvs_get_u8(nvs, "pending_clear", &rtc_state.pending_clear);
     uint8_t m = BMC_PASS_AUTO;
     if (nvs_get_u8(nvs, "mode", &m) == ESP_OK && (m == BMC_PASS_AUTO || m == BMC_PASS_AWAKE))
         rtc_state.mode = m;
@@ -548,6 +550,38 @@ static esp_err_t save_nvs_blob(const char *key, const void *data, size_t len)
     return err;
 }
 
+/* The NVS intent outlives an interrupted sector erase. Check every SPP1
+ * header, including orphaned pages left by older firmware. */
+static esp_err_t finish_clear_locked(void)
+{
+    if (!rtc_state.pending_clear) return ESP_OK;
+    if (!storage_ready_locked()) return ESP_FAIL;
+    open_storage_partition();
+    if (!storage_part && rtc_state.flash_records) return ESP_FAIL;
+    for (uint32_t slot = 0; slot < storage_total_pages; ++slot) {
+        size_t base = slot * BMC_PASS_PAGE_SIZE;
+        uint32_t magic;
+        esp_err_t err = esp_partition_read(storage_part, base, &magic, sizeof(magic));
+        if (err != ESP_OK) return err;
+        if (magic != BMC_PASS_PAGE_MAGIC) continue;
+        err = esp_partition_erase_range(storage_part, base, BMC_PASS_PAGE_SIZE);
+        if (err != ESP_OK) return err;
+    }
+    delivered_seq = 0;
+    rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
+    rtc_state.flash_head_slot = 0;
+    rtc_state.flash_records = 0;
+    rtc_state.arena_used = 0;
+    rtc_state.arena_records = 0;
+    memset(rtc_state.cooldown, 0, sizeof(rtc_state.cooldown));
+    rtc_state.cd_cursor = 0;
+    rtc_seal();
+    esp_err_t err = save_nvs_u8("pending_clear", 0);
+    if (err == ESP_OK) rtc_state.pending_clear = 0;
+    rtc_seal();
+    return err;
+}
+
 static void lock_pass(void)
 {
     if (pass_lock) xSemaphoreTake(pass_lock, portMAX_DELAY);
@@ -589,6 +623,8 @@ void bmc_pass_init(bool fast_wake)
         }
         rtc_seal();
     }
+    if (finish_clear_locked() != ESP_OK)
+        ESP_LOGW(TAG, "streetpass clear pending, retry required");
     atomic_store(&flight_mode, rtc_state.flight != 0);
     tx_dirty = true;
     pass_initialized = true;
@@ -638,7 +674,7 @@ esp_err_t bmc_set_flight_mode(bool enabled)
 
 static bool pass_enabled_locked(void)
 {
-    return rtc_state.activation == PASS_ENABLED &&
+    return !rtc_state.pending_clear && rtc_state.activation == PASS_ENABLED &&
            rtc_state.own_len >= BMC_PASS_MIN_FRAME && !rtc_state.flight;
 }
 
@@ -1321,6 +1357,7 @@ static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
 static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capacity)
 {
     if (capacity < 64) return ESP_ERR_INVALID_SIZE;
+    if (rtc_state.pending_clear) return ESP_ERR_INVALID_STATE;
     if (ack_seq > delivered_seq) {
         snprintf(response, capacity, "streetpass ack exceeds delivered range");
         return ESP_ERR_INVALID_ARG;
@@ -1562,28 +1599,20 @@ esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *respo
     if (!strcmp(request, "ble-pass-clear") || !strcmp(request, "ble-pass-reset")) {
         bool full_reset = !strcmp(request, "ble-pass-reset");
         lock_pass();
-        if (!storage_ready_locked()) {
-            unlock_pass();
-            return ESP_FAIL;
-        }
-        if (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
-            open_storage_partition();
-            if (storage_part) {
-                uint32_t pages = rtc_state.flash_tail_seq - rtc_state.flash_head_seq;
-                for (uint32_t i = 0; i < pages && i < storage_total_pages; ++i) {
-                    uint32_t slot = (rtc_state.flash_head_slot + i) % storage_total_pages;
-                    (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
-                }
+        esp_err_t err = ESP_OK;
+        if (!rtc_state.pending_clear) {
+            err = save_nvs_u8("pending_clear", 1);
+            if (err == ESP_OK) {
+                rtc_state.pending_clear = 1;
+                rtc_seal();
             }
         }
-        delivered_seq = 0;
-        rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
-        rtc_state.flash_head_slot = 0;
-        rtc_state.flash_records = 0;
-        rtc_state.arena_used = 0;
-        rtc_state.arena_records = 0;
-        memset(rtc_state.cooldown, 0, sizeof(rtc_state.cooldown));
-        rtc_state.cd_cursor = 0;
+        if (err == ESP_OK) err = finish_clear_locked();
+        if (err != ESP_OK) {
+            snprintf(response, capacity, "streetpass clear failed, retry");
+            unlock_pass();
+            return err;
+        }
         if (full_reset) {
             rtc_state.mode = BMC_PASS_AUTO;
             rtc_state.activation = PASS_UNCONFIRMED;
