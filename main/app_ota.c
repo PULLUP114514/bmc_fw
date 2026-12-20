@@ -83,7 +83,7 @@ static void release_unused_assembly(void)
     free(unused);
 }
 
-static esp_err_t persist(bool value)
+static esp_err_t write_pending(bool value)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open("app_ota", NVS_READWRITE, &h);
@@ -91,6 +91,12 @@ static esp_err_t persist(bool value)
     err = nvs_set_u8(h, "pending", value);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    return err;
+}
+
+static esp_err_t persist(bool value)
+{
+    esp_err_t err = write_pending(value);
     if (err == ESP_OK) pending = value;
     return err;
 }
@@ -619,15 +625,25 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         if (!finished && (!completed_image || queued || assembled || ingress_busy || status.state != 4 || !requested)) err = ESP_ERR_INVALID_STATE;
         if (err == ESP_OK) finishing = true;
         portEXIT_CRITICAL(&lock);
-        if (err == ESP_OK && !finished && bmc_ota_staged()) err = bmc_ota_commit();
-        if (err == ESP_OK && !finished) err = persist(false);
+        /* END has verified every NAND image. Clear the durable guard before switching
+         * slots, but continue blocking normal boot in RAM until the switch succeeds. */
+        if (err == ESP_OK && !finished) err = write_pending(false);
+        bool retry_finish = false;
+        if (err == ESP_OK && !finished && bmc_ota_staged()) {
+            err = bmc_ota_commit();
+            if (err != ESP_OK) {
+                /* If restoring the guard fails, do not allow more writes until a
+                 * fresh preparation or a retry of this exact finish. */
+                retry_finish = write_pending(true) != ESP_OK;
+            }
+        }
         if (err == ESP_OK) {
             portENTER_CRITICAL(&lock);
-            requested = false;
+            pending = requested = false;
             published = &idle;
             transaction_finished = true;
             portEXIT_CRITICAL(&lock);
-        } else if (!bmc_ota_committed()) {
+        } else if (!retry_finish && !bmc_ota_committed()) {
             portENTER_CRITICAL(&lock);
             finishing = false;
             portEXIT_CRITICAL(&lock);

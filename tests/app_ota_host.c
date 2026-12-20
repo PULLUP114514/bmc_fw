@@ -13,7 +13,7 @@ esp_err_t bmc_mainsys_set(bool enabled) { assert(enabled); return ESP_OK; }
 esp_err_t bmc_runtime_power_on(void) { return ESP_OK; }
 static bool staged_bmc, committed_bmc;
 static unsigned bmc_received, bmc_total, bmc_commits, bmc_reboots;
-static esp_err_t bmc_end_error;
+static esp_err_t bmc_end_error, bmc_commit_error;
 static bool reset_during_stage_write;
 esp_err_t bmc_ota_init(void) { return ESP_OK; }
 esp_err_t bmc_ota_stage_begin(uint32_t total_bytes, const uint8_t hash[32])
@@ -45,6 +45,8 @@ esp_err_t bmc_ota_commit(void)
     assert(app_ota_upload(part,sizeof(part))==ESP_ERR_INVALID_STATE);
     assert(app_ota_submit_frame((const uint8_t *)&next,sizeof(next))==ESP_ERR_INVALID_STATE);
     assert(finishing && !queued && !assembled);
+    assert(!mock_pending && pending);
+    if (bmc_commit_error) return bmc_commit_error;
     if(!committed_bmc)bmc_commits++;
     committed_bmc=true;
     return ESP_OK;
@@ -498,9 +500,14 @@ int main(void)
         if(use_http) {
             nvs_fail_commit=true;
             assert(app_ota_command("ota-finish",msg,sizeof(msg))!=ESP_OK);
-            assert(committed_bmc && finishing && pending && !transaction_finished);
+            assert(!committed_bmc && !bmc_commits && pending && mock_pending && !transaction_finished);
             assert(app_ota_command("ota-reboot",msg,sizeof(msg))!=ESP_OK);
             nvs_fail_commit=false;
+            bmc_commit_error=ESP_FAIL;
+            assert(app_ota_command("ota-finish",msg,sizeof(msg))==ESP_FAIL);
+            assert(!committed_bmc && !bmc_commits && pending && mock_pending && !transaction_finished);
+            bmc_commit_error=ESP_OK;
+            puts("BMC-29: NVS failure did not select slot, selection failure restored guard");
         }
         assert(app_ota_command("ota-finish",msg,sizeof(msg))==ESP_OK);
         assert(!pending && bmc_commits==1 && !bmc_reboots && transaction_finished);
