@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "bmc_sleep.h"
+#include "bmc_lifecycle.h"
 #include "../bootloader_components/bmc_rescue/recovery_state.h"
 #include "../bootloader_components/bmc_rescue/sleep_state.h"
 
@@ -14,6 +15,12 @@ static int prepare_error, start_error, tasks, fel_calls;
 static int control_lock, uart_default_divider, spi_error;
 static int64_t normal_boot_started_ms;
 static bool boot_decided, held, fel_default;
+static int64_t clock_ms = 5000, key_boot_pressed_at;
+static bool key_boot_active, key_stable, key_raw, self_ota_active, rescue_mode;
+static uint64_t key_changed;
+static enum { KEY_BOOT_WAIT_SCREEN, KEY_BOOT_SCREEN_LIT, KEY_BOOT_NO_SPLASH } key_boot_screen;
+static struct bmc_lifecycle lifecycle;
+static int boots, rescues;
 
 #define bootloader_common_get_rtc_retain_mem() (&rtc)
 #define bootloader_common_reset_rtc_retain_mem() ((void)0)
@@ -33,7 +40,12 @@ static bool boot_decided, held, fel_default;
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define EPASS_DISPLAY_RESCUE 1
-#define bmc_debug_enter_rescue(...) ESP_OK
+#define bmc_debug_enter_rescue(...) (++rescues, ESP_OK)
+#define ESP_LOGW(...) ((void)0)
+#define bmc_sleep_mark_awake() bmc_sleep_retain(rtc.custom, false)
+#define BmcRuntimeChargePending() false
+#define bmc_runtime_can_sleep() false
+#define spl_nand_is_fel() false
 #define esp_task_wdt_reset() ESP_OK
 #define xSemaphoreTake(...) ((void)0)
 #define xSemaphoreGive(...) ((void)0)
@@ -70,11 +82,11 @@ static bool boot_decided, held, fel_default;
 #define app_ota_pending() false
 #define spl_nand_enter_fel() (fel_calls++, ESP_OK)
 #define BmcRuntimeBootCharge() start_error
-#define spl_nand_boot(...) start_error
+#define spl_nand_boot(...) (++boots, start_error)
 #define vTaskDelay(...) ((void)0)
 #define gpio_set_level(...) ((void)0)
 #define esp_restart() do { ++restarts; return debug_err; } while (0)
-#define esp_timer_get_time() 5000000
+#define esp_timer_get_time() (clock_ms * 1000)
 
 esp_err_t bmc_debug_boot_default(bmc_boot_t boot);
 #include "boot_under_test.h"
@@ -126,6 +138,30 @@ int main(void)
             pm_error = task_error = 0;
             assert(attempt(boot) == ESP_OK && !bmc_recovery_boot_attempts());
         }
+    }
+    for (int ready = 0; ready <= 1; ++ready) {
+        bmc_sleep_retain_key(rtc.custom, 42);
+        rtc.custom[0] = bmc_recovery_encode_pair(0, 0);
+        assert(attempt(BMC_BOOT_KEY) == ESP_OK);
+        boots = rescues = 0;
+        key_boot_active = true;
+        key_boot_screen = KEY_BOOT_SCREEN_LIT;
+        lifecycle.armed = ready;
+        assert(poll_key_boot(clock_ms) == BMC_BUTTON_NONE);
+        assert(!key_boot_active && !bmc_sleep_key_pending(rtc.custom));
+        assert(!bmc_recovery_d1s_attempts());
+        for (int n = 1; n <= 3; ++n) {
+            clock_ms += 29999;
+            poll_ready(ready);
+            assert(bmc_recovery_d1s_attempts() == (unsigned)(ready ? 0 : n - 1));
+            ++clock_ms;
+            poll_ready(ready);
+            assert(bmc_recovery_d1s_attempts() == (unsigned)(ready ? 0 : n));
+            assert(boots == (ready ? 0 : n < 3 ? n : 2));
+            assert(rescues == (!ready && n == 3));
+        }
+        printf("key-up ready=%d timeouts=%u retries=%d rescue=%d\n", ready,
+               bmc_recovery_d1s_attempts(), boots, rescues);
     }
     prepare_error = 88;
     restarts = 0;

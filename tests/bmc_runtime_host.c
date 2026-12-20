@@ -70,10 +70,12 @@ esp_err_t SplNandBootCharge(void)
     return charge_error;
 }
 void bmc_sleep_mark_off(bool wait_release) { (void)wait_release; }
-void bmc_sleep_mark_awake(void) {}
+void bmc_sleep_mark_awake(void)
+{
+    if (lifecycle.state != BMC_APP_OFF && lifecycle.released) ++confirmed_boots;
+}
 void bmc_sleep_start_key_boot(void) {}
 uint64_t bmc_sleep_key_elapsed_ms(void) { return fake_key_age_ms; }
-void bmc_sleep_confirm_key_boot(bool app_ready) { (void)app_ready; ++confirmed_boots; }
 esp_err_t bmc_wifi_stop(void) { return stop_error; }
 esp_err_t bmc_mainsys_force_off(void)
 {

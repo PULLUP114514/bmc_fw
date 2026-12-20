@@ -583,7 +583,8 @@ static enum bmc_button_action poll_key_boot(uint64_t now)
         key_boot_active = false;
         lifecycle.released = true;
         if (!confirmed) return BMC_BUTTON_CUT;
-        bmc_sleep_confirm_key_boot(lifecycle.armed);
+        /* Key-up confirms intent. Only the READY timeout counts a failed boot. */
+        bmc_sleep_mark_awake();
     } else if (key_raw && (int64_t)now - key_boot_pressed_at >= BMC_KEY_RESCUE_MS) {
         key_boot_active = false;
         bmc_sleep_mark_awake();
