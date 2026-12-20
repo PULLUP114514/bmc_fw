@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import stat
+import tempfile
 import struct
 import zlib
 from urllib.parse import urlsplit
@@ -208,23 +210,49 @@ class Client:
         return offset
 
     def get(self, remote, local):
-        offset, size = 0, self.stat(remote)['size']
+        info = self.stat(remote)
+        offset, size = 0, info['size']
         chunk_size = self.burst_size - HEADER.size
         request_size = HEADER.size + len(os.fsencode(remote))
         batch_size = min(16, 4094 // (request_size + 2))
-        with open(local, 'wb') as target:
-            while offset < size:
-                requests, position = [], offset
-                for _ in range(batch_size):
-                    count = min(chunk_size, size - position)
-                    if not count:
-                        break
-                    requests.append((READ, remote, position, count))
-                    position += count
-                for request, (data, offset, amount) in zip(requests, self.batch(requests)):
-                    if amount != request[3]:
-                        raise RuntimeError('下载期间文件长度改变')
-                    target.write(data)
+        if not batch_size:
+            raise ValueError('路径过长，无法读取数据')
+        destination = Path(local)
+        try:
+            previous = destination.lstat()
+        except FileNotFoundError:
+            previous = None
+        if previous and not stat.S_ISREG(previous.st_mode):
+            raise ValueError('本机下载目标必须是普通文件')
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix='.epass-get-',
+                                             delete=False) as target:
+                temporary = Path(target.name)
+                while offset < size:
+                    requests, position = [], offset
+                    for _ in range(batch_size):
+                        count = min(chunk_size, size - position)
+                        if not count:
+                            break
+                        requests.append((READ, remote, position, count))
+                        position += count
+                    for request, (data, offset, amount) in zip(requests, self.batch(requests), strict=True):
+                        if amount != request[3] or len(data) != amount:
+                            raise RuntimeError('下载期间文件长度改变')
+                        if target.write(data) != amount:
+                            raise OSError('本机下载文件写入不完整')
+                if self.stat(remote) != info:
+                    raise RuntimeError('下载期间远端文件已改变')
+                target.flush()
+                if previous:
+                    os.fchmod(target.fileno(), previous.st_mode & 0o777)
+                os.fsync(target.fileno())
+            temporary.replace(destination)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return offset
 
 
