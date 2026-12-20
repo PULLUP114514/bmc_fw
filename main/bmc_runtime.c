@@ -514,8 +514,11 @@ static void cut_power(bool forced)
     esp_err_t err = bmc_wifi_stop();
     if (forced) err = ESP_OK;
     if (err != ESP_OK) {
-        lifecycle.shutdown_at = 0;
-        ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff cancelled", esp_err_to_name(err));
+        /* Linux can already be halted. Retry an accepted shutdown locally
+         * without bypassing the Wi-Fi interlock or requiring a new request. */
+        if (lifecycle.state == BMC_APP_STOPPING)
+            lifecycle.shutdown_at = esp_timer_get_time() / 1000 + BMC_SHUTDOWN_DELAY_MS;
+        ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff deferred", esp_err_to_name(err));
         return;
     }
     BmcSleepRecordPowerOff();

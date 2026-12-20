@@ -807,21 +807,48 @@ static void test_failed_cut(void)
     assert(!response[5] && !lifecycle.armed);
     stop_error = ESP_FAIL;
     advance(300);
-    assert(!cuts && !holds && mainsys && !lifecycle.shutdown_at);
+    uint64_t retry_at = (uint64_t)(fake_us / 1000) + 300;
+    assert(!cuts && !holds && mainsys && lifecycle.shutdown_at == retry_at);
     assert(lifecycle.state == BMC_APP_STOPPING && !lifecycle.armed);
     stop_error = ESP_OK;
     transact(9, epoch);
-    assert(!response[5] && lifecycle.shutdown_at == (uint64_t)(fake_us / 1000) + 300);
+    assert(!response[5] && lifecycle.shutdown_at == retry_at);
     assert(!lifecycle.armed && ready_marks == marks && awake_notes == notes);
     advance(300);
     assert(cuts == 1 && holds == 1 && !mainsys && fake_core);
 
+    for (unsigned resend = 0; resend < 2; ++resend) {
+        fresh();
+        transact(2, lifecycle.epoch);
+        stop_error = ESP_FAIL;
+        transact(3, lifecycle.epoch);
+        advance(310);
+        retry_at = (uint64_t)(fake_us / 1000) + 300;
+        assert(!cuts && !holds && mainsys && !fake_core && lifecycle.shutdown_at == retry_at);
+        assert(lifecycle.state == BMC_APP_STOPPING && !file_allowed);
+        stop_error = ESP_OK;
+        if (resend) {
+            transact(3, lifecycle.epoch);
+            assert(!response[5] && lifecycle.shutdown_at == retry_at);
+        }
+        advance((unsigned)(retry_at - fake_us / 1000 - 1));
+        assert(!cuts && mainsys);
+        advance(1);
+        advance(2000);
+        assert(cuts == 1 && holds == 1 && !mainsys && fake_core && !lifecycle.shutdown_at);
+    }
     fresh();
     transact(2, lifecycle.epoch);
-    stop_error = ESP_FAIL;
     transact(3, lifecycle.epoch);
-    advance(300);
-    assert(!cuts && !holds && mainsys && !fake_core && !lifecycle.shutdown_at);
+    stop_error = ESP_FAIL;
+    for (int i = 0; i < 3; ++i) {
+        advance(300);
+        assert(!cuts && !holds && mainsys && lifecycle.shutdown_at == (uint64_t)(fake_us / 1000) + 300);
+    }
+    bmc_runtime_boot_seen();
+    stop_error = ESP_OK;
+    advance(310);
+    assert(!cuts && mainsys && !lifecycle.shutdown_at && !lifecycle.armed);
     fresh();
     transact(2, lifecycle.epoch);
     hold_error = ESP_FAIL;
