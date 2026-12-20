@@ -20,6 +20,7 @@
 
 #define BMC_PASS_RTC_MAGIC  0x53504155u /* "SPAU" */
 enum { PASS_UNCONFIRMED, PASS_DISABLED, PASS_ENABLED };
+enum { CLEAR_NONE, CLEAR_RECORDS, CLEAR_ALL };
 #define BMC_PASS_PAGE_MAGIC 0x31505053u /* "SPP1" */
 #define BMC_PASS_PAGE_SIZE  4096u
 #define BMC_PASS_PAGE_DATA  4080u
@@ -492,7 +493,13 @@ static void load_nvs_config(void)
     nvs_handle_t nvs;
     if (nvs_open("ble_pass", NVS_READONLY, &nvs) != ESP_OK) return;
 
-    (void)nvs_get_u8(nvs, "pending_clear", &rtc_state.pending_clear);
+    esp_err_t err = nvs_get_u8(nvs, "pending_clear", &rtc_state.pending_clear);
+    if ((err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) ||
+        rtc_state.pending_clear == CLEAR_ALL) {
+        /* Do not publish a mixture of new and old settings while recovering. */
+        nvs_close(nvs);
+        return;
+    }
     uint8_t m = BMC_PASS_AUTO;
     if (nvs_get_u8(nvs, "mode", &m) == ESP_OK && (m == BMC_PASS_AUTO || m == BMC_PASS_AWAKE))
         rtc_state.mode = m;
@@ -550,11 +557,33 @@ static esp_err_t save_nvs_blob(const char *key, const void *data, size_t len)
     return err;
 }
 
+static esp_err_t reset_settings_locked(void)
+{
+    esp_err_t err = save_nvs_u8("activation", PASS_UNCONFIRMED);
+    if (err == ESP_OK) err = save_nvs_u8("mode", BMC_PASS_AUTO);
+    if (err == ESP_OK) err = save_nvs_blob("card", NULL, 0);
+    if (err == ESP_OK) err = save_nvs_blob("blocked", NULL, 0);
+    if (err != ESP_OK) return err;
+
+    rtc_state.mode = BMC_PASS_AUTO;
+    rtc_state.activation = PASS_UNCONFIRMED;
+    stage_high_water = stage_expected = 0;
+    rtc_state.own_len = 0;
+    memset(rtc_state.own_frame, 0, sizeof(rtc_state.own_frame));
+    memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
+    rtc_state.blocked_count = 0;
+    rtc_state.blocked_cursor = 0;
+    rtc_state.pocket_elapsed_ms = 0;
+    tx_dirty = true;
+    return ESP_OK;
+}
+
 /* The NVS intent outlives an interrupted sector erase. Check every SPP1
  * header, including orphaned pages left by older firmware. */
 static esp_err_t finish_clear_locked(void)
 {
     if (!rtc_state.pending_clear) return ESP_OK;
+    if (rtc_state.pending_clear > CLEAR_ALL) return ESP_ERR_INVALID_STATE;
     if (!storage_ready_locked()) return ESP_FAIL;
     open_storage_partition();
     if (!storage_part && rtc_state.flash_records) return ESP_FAIL;
@@ -565,6 +594,10 @@ static esp_err_t finish_clear_locked(void)
         if (err != ESP_OK) return err;
         if (magic != BMC_PASS_PAGE_MAGIC) continue;
         err = esp_partition_erase_range(storage_part, base, BMC_PASS_PAGE_SIZE);
+        if (err != ESP_OK) return err;
+    }
+    if (rtc_state.pending_clear == CLEAR_ALL) {
+        esp_err_t err = reset_settings_locked();
         if (err != ESP_OK) return err;
     }
     delivered_seq = 0;
@@ -1445,6 +1478,18 @@ esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *respo
     if (!request || !response || capacity < 32) return ESP_ERR_INVALID_ARG;
     if (!pass_initialized) bmc_pass_init(false);
 
+    /* While an incomplete reset owns the settings, allow only queries and
+     * explicit retries. A later write must not be silently undone on boot. */
+    if (strcmp(request, "ble-pass-status") && strcmp(request, "ble-pass-clear") &&
+        strcmp(request, "ble-pass-reset")) {
+        lock_pass();
+        bool pending = rtc_state.pending_clear == CLEAR_ALL;
+        unlock_pass();
+        if (pending) {
+            snprintf(response, capacity, "streetpass reset pending, retry");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
     if (!strcmp(request, "ble-pass-status")) {
         lock_pass();
         write_status_locked(response, capacity);
@@ -1600,10 +1645,11 @@ esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *respo
         bool full_reset = !strcmp(request, "ble-pass-reset");
         lock_pass();
         esp_err_t err = ESP_OK;
-        if (!rtc_state.pending_clear) {
-            err = save_nvs_u8("pending_clear", 1);
+        uint8_t intent = full_reset ? CLEAR_ALL : CLEAR_RECORDS;
+        if (rtc_state.pending_clear < intent) {
+            err = save_nvs_u8("pending_clear", intent);
             if (err == ESP_OK) {
-                rtc_state.pending_clear = 1;
+                rtc_state.pending_clear = intent;
                 rtc_seal();
             }
         }
@@ -1613,23 +1659,6 @@ esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *respo
             unlock_pass();
             return err;
         }
-        if (full_reset) {
-            rtc_state.mode = BMC_PASS_AUTO;
-            rtc_state.activation = PASS_UNCONFIRMED;
-            stage_high_water = stage_expected = 0;
-            rtc_state.own_len = 0;
-            memset(rtc_state.own_frame, 0, sizeof(rtc_state.own_frame));
-            memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
-            rtc_state.blocked_count = 0;
-            rtc_state.blocked_cursor = 0;
-            rtc_state.pocket_elapsed_ms = 0;
-            tx_dirty = true;
-            (void)save_nvs_u8("activation", PASS_UNCONFIRMED);
-            (void)save_nvs_u8("mode", BMC_PASS_AUTO);
-            (void)save_nvs_blob("card", NULL, 0);
-            (void)save_nvs_blob("blocked", NULL, 0);
-        }
-        rtc_seal();
         write_status_locked(response, capacity);
         unlock_pass();
         return ESP_OK;

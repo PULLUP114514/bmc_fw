@@ -66,6 +66,13 @@ static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *out)
 static void nvs_close(nvs_handle_t h) { (void)h; }
 static esp_err_t nvs_commit(nvs_handle_t h) { assert(h == NVS_READWRITE); ++nvs_write_commits; return ESP_OK; }
 static uint8_t saved_flight, pending_clear;
+static const char *fail_key;
+static bool nvs_fault(const char *key)
+{
+    if (!fail_key || strcmp(key, fail_key)) return false;
+    fail_key = NULL;
+    return true;
+}
 static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 {
     (void)h;
@@ -77,6 +84,7 @@ static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 }
 static esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
     if (!strcmp(k, "pending_clear")) { pending_clear = v; return ESP_OK; }
     if (!strcmp(k, "flight")) { saved_flight = v; return ESP_OK; }
     if (!strcmp(k, "activation")) {
@@ -113,6 +121,7 @@ static esp_err_t nvs_get_blob(nvs_handle_t h, const char *k, void *out, size_t *
 }
 static esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *data, size_t len)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
     assert(h == NVS_READWRITE);
     if (!strcmp(k, "page_undo")) {
         if (fail_io('N')) return ESP_FAIL;
@@ -137,6 +146,7 @@ static esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *data, s
 }
 static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
     assert(h == NVS_READWRITE);
     if (!strcmp(k, "page_undo")) {
         if (fail_io('C')) return ESP_FAIL;
@@ -408,6 +418,29 @@ static void test_clear_retry(void)
     }
 }
 
+static void test_reset_recovery(void)
+{
+    const char *keys[] = {"activation", "mode", "card", "blocked"};
+    char reply[1024];
+    uint8_t frame[152];
+    make_card(44, 0, 140, 1, frame);
+    for (unsigned i = 0; i < 4; ++i) {
+        stage_and_commit_card(frame, sizeof(frame));
+        assert(bmc_pass_command("ble-pass-mode awake", reply, sizeof(reply)) == ESP_OK);
+        assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) == ESP_OK);
+        assert(bmc_pass_command("ble-pass-block 0000000000000001", reply, sizeof(reply)) == ESP_OK);
+        fail_key = keys[i];
+        assert(bmc_pass_command("ble-pass-reset", reply, sizeof(reply)) != ESP_OK);
+        assert(!fail_key && pending_clear == CLEAR_ALL && !pass_enabled_locked());
+        assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) != ESP_OK);
+        pass_cold_boot();
+        assert(!pending_clear && !nvs_activation && nvs_mode_val == BMC_PASS_AUTO);
+        assert(!nvs_has_blocked && !nvs_has_card && !rtc_state.own_len && !rtc_state.blocked_count);
+        assert(!rtc_state.activation && rtc_state.mode == BMC_PASS_AUTO);
+        assert(bmc_pass_command("ble-pass-reset", reply, sizeof(reply)) == ESP_OK);
+    }
+}
+
 int main(void)
 {
     memset(fake_flash, 0xff, sizeof(fake_flash));
@@ -634,6 +667,7 @@ int main(void)
     test_pop_gap();
     test_card_owner();
     test_clear_retry();
+    test_reset_recovery();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }
