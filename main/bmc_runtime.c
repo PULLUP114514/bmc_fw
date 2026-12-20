@@ -515,7 +515,7 @@ esp_err_t bmc_runtime_power_on(void)
 static void cut_power(bool forced)
 {
     /* Stop Wi-Fi before removing its rail; a stop failure leaves rescue powered. */
-    esp_err_t err = bmc_wifi_stop();
+    esp_err_t err = bmc_mainsys_prepare_off();
     if (forced) err = ESP_OK;
     if (err != ESP_OK) {
         /* Linux can already be halted. Retry an accepted shutdown locally

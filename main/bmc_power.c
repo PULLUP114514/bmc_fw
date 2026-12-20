@@ -9,9 +9,11 @@
 
 static SemaphoreHandle_t power_lock;
 static bool initialized;
+static bool wifi_quiesced;
 
 static esp_err_t stop_wifi(void)
 {
+    if (wifi_quiesced) return ESP_OK;
     bmc_link_invalidate();
     esp_err_t err = esp_wifi_stop();
     return err == ESP_ERR_WIFI_NOT_INIT || err == ESP_ERR_WIFI_NOT_STARTED ? ESP_OK : err;
@@ -52,6 +54,18 @@ bool bmc_mainsys_enabled(void)
     return enabled;
 }
 
+esp_err_t bmc_mainsys_prepare_off(void)
+{
+    if (!power_lock) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(power_lock, portMAX_DELAY);
+    esp_err_t err = initialized ? stop_wifi() : ESP_ERR_INVALID_STATE;
+    /* APP reset invalidates the shutdown epoch. Finish the only fallible
+     * Wi-Fi stop before that point and exclude starts until power returns. */
+    if (err == ESP_OK) wifi_quiesced = true;
+    xSemaphoreGive(power_lock);
+    return err;
+}
+
 esp_err_t bmc_mainsys_set(bool enabled)
 {
     if (!power_lock) return ESP_ERR_INVALID_STATE;
@@ -60,7 +74,10 @@ esp_err_t bmc_mainsys_set(bool enabled)
     if (err == ESP_OK && !enabled) err = stop_wifi();
     if (err == ESP_OK) {
         err = gpio_set_level(BMC_PIN_MAINSYS_DIS, enabled ? 0 : 1);
-        if (err == ESP_OK && enabled) vTaskDelay(pdMS_TO_TICKS(20) + 1);
+        if (err == ESP_OK && enabled) {
+            vTaskDelay(pdMS_TO_TICKS(20) + 1);
+            wifi_quiesced = false;
+        }
     }
     xSemaphoreGive(power_lock);
     return err;
@@ -71,7 +88,7 @@ esp_err_t bmc_wifi_start(void)
     if (!power_lock) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(power_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (initialized && gpio_get_level(BMC_PIN_MAINSYS_DIS) == 0)
+    if (initialized && !wifi_quiesced && gpio_get_level(BMC_PIN_MAINSYS_DIS) == 0)
         err = esp_wifi_start();
     xSemaphoreGive(power_lock);
     return err;
@@ -102,7 +119,7 @@ esp_err_t bmc_wifi_apply(esp_err_t (*apply)(void *), void *arg)
     if (!power_lock || !apply) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(power_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (initialized && gpio_get_level(BMC_PIN_MAINSYS_DIS) == 0)
+    if (initialized && !wifi_quiesced && gpio_get_level(BMC_PIN_MAINSYS_DIS) == 0)
         err = apply(arg);
     xSemaphoreGive(power_lock);
     return err;

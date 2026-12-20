@@ -80,7 +80,7 @@ void bmc_sleep_mark_awake(void)
 }
 void bmc_sleep_start_key_boot(void) {}
 uint64_t bmc_sleep_key_elapsed_ms(void) { return fake_key_age_ms; }
-esp_err_t bmc_wifi_stop(void) { return stop_error; }
+esp_err_t bmc_mainsys_prepare_off(void) { return stop_error; }
 esp_err_t bmc_mainsys_force_off(void)
 {
     cuts++;
@@ -851,6 +851,16 @@ static void test_failed_cut(void)
     stop_error = ESP_OK;
     advance(310);
     assert(!cuts && mainsys && !lifecycle.shutdown_at && !lifecycle.armed);
+    fresh();
+    transact(2, lifecycle.epoch);
+    transact(3, lifecycle.epoch);
+    stop_error = ESP_FAIL;
+    advance(300);
+    press();
+    for (int i = 0; i < 49; ++i) advance(100);
+    assert(!cuts && !holds && mainsys && lifecycle.shutdown_at);
+    advance(100);
+    assert(cuts == 1 && holds == 1 && !mainsys && fake_core);
     fresh();
     transact(2, lifecycle.epoch);
     hold_error = ESP_FAIL;

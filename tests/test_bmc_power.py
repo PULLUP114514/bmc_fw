@@ -89,6 +89,27 @@ int main(void) {
     stop_error=0;
     assert(bmc_mainsys_set(true)==ESP_OK);
     assert(bmc_wifi_start()==ESP_OK && started);
+    int before = stop_calls;
+    stop_error=99;
+    assert(bmc_mainsys_prepare_off()==99 && !level && started);
+    assert(bmc_mainsys_prepare_off()==99 && !level && started);
+    stop_error=0;
+    assert(bmc_mainsys_prepare_off()==ESP_OK && !level && !started);
+    assert(stop_calls==before+3);
+    assert(bmc_wifi_start()==ESP_ERR_INVALID_STATE);
+    assert(bmc_wifi_apply(apply_under_power,&callback_result)==ESP_ERR_INVALID_STATE);
+    stop_error=99; /* A second stop after APP reset would strand the system. */
+    assert(bmc_mainsys_set(false)==ESP_OK && level && !started);
+    assert(bmc_wifi_stop()==ESP_OK && stop_calls==before+3);
+    assert(bmc_mainsys_set(true)==ESP_OK);
+    assert(bmc_wifi_start()==ESP_OK && started);
+    stop_error=0;
+    assert(bmc_mainsys_prepare_off()==ESP_OK);
+    gpio_error=88;
+    assert(bmc_mainsys_set(false)==88 && !level && !started);
+    assert(bmc_mainsys_set(true)==88 && bmc_wifi_start()==ESP_ERR_INVALID_STATE);
+    gpio_error=0;
+    assert(bmc_mainsys_set(true)==ESP_OK && bmc_wifi_start()==ESP_OK);
     stop_error=99;
     force_expected=1;
     assert(bmc_mainsys_force_off()==ESP_OK && level==1);
