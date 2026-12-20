@@ -913,8 +913,7 @@ esp_err_t bmc_debug_init(bmc_boot_t boot)
     ESP_RETURN_ON_ERROR(bmc_pm_radio_ready(), TAG, "BLE power management");
     if (boot != BMC_BOOT_DEFAULT) {
         if (boot == BMC_BOOT_KEY) bmc_runtime_resume_key_boot();
-        esp_err_t err = bmc_debug_boot_default(boot);
-        if (err != ESP_OK) ESP_LOGE(TAG, "Wake boot: %s", esp_err_to_name(err));
+        ESP_RETURN_ON_ERROR(bmc_debug_boot_default(boot), TAG, "Wake boot");
     }
     if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 7, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
