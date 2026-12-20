@@ -15,8 +15,9 @@
 #define BLE_GAP_ADV_ITVL_MS(ms) ((ms) * 8u / 5u)
 #define BLE_GAP_ADV_FAST_INTERVAL1_MIN BLE_GAP_ADV_ITVL_MS(30)
 #define BLE_GAP_ADV_FAST_INTERVAL1_MAX BLE_GAP_ADV_ITVL_MS(60)
-#define portENTER_CRITICAL(p) ((void)(p))
-#define portEXIT_CRITICAL(p) ((void)(p))
+static unsigned critical_depth;
+#define portENTER_CRITICAL(p) do { (void)(p); ++critical_depth; } while (0)
+#define portEXIT_CRITICAL(p) do { (void)(p); assert(critical_depth); --critical_depth; } while (0)
 #define pdMS_TO_TICKS(ms) (ms)
 
 typedef uint32_t TickType_t;
@@ -100,8 +101,20 @@ static int ble_gap_adv_start(uint8_t type, void *peer, int duration, const struc
     advertising = true;
     return 0;
 }
-static bool ble_sec_need_fast_adv(void) { return false; }
-static bool ble_sec_take_adv_dirty(void) { return false; }
+static bool force_fast, security_dirty;
+static bool ble_sec_need_fast_adv(void)
+{
+    /* On the C3 both security queries take a potentially blocking mutex. */
+    assert(!critical_depth);
+    return force_fast;
+}
+static bool ble_sec_take_adv_dirty(void)
+{
+    assert(!critical_depth);
+    bool dirty = security_dirty;
+    security_dirty = false;
+    return dirty;
+}
 
 static uint32_t connection_serial, owner, stream;
 static uint8_t bond;
@@ -254,7 +267,7 @@ static void test_cast(void)
     control("display-hid prepare", "switch");
     assert(cast.phase == ARMED);
     disconnected();
-    assert(cast.phase == WAIT_HID && !want_slow_advertising());
+    assert(cast.phase == WAIT_HID && !want_slow_advertising(false));
     assert(start_advertising(false) && visible);
     advertising = false;
     connection = 2;
@@ -418,6 +431,18 @@ int main(void)
     poll(true);
     poll(false);
     assert(advertising && applied_adv_min == BLE_GAP_ADV_ITVL_MS(250));
+
+    force_fast = security_dirty = true;
+    mode("ble-adv-status", "mode=fast policy=manual");
+    poll(false);
+    poll(false);
+    assert(advertising && applied_adv_min == BLE_GAP_ADV_FAST_INTERVAL1_MIN);
+    force_fast = false;
+    security_dirty = true;
+    poll(false);
+    poll(false);
+    assert(advertising && applied_adv_min == BLE_GAP_ADV_ITVL_MS(250));
+    assert(!critical_depth);
 
     mode("ble-adv off", "mode=off policy=manual connected=0 advertising=1");
     fail_stop = true;
