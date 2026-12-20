@@ -52,6 +52,8 @@ static unsigned confirmed_boots;
 static uint64_t fake_key_age_ms;
 static unsigned charge_boots, charge_handoffs;
 void BmcDebugChargeHandoff(void) { ++charge_handoffs; }
+static bool growing;
+bool BmcDebugDataGrowth(bool active) { growing = active; return true; }
 static esp_err_t charge_error;
 static bool external_power, previous_power, maintenance;
 bool BmcDebugChargeAllowed(void) { return !maintenance && !ota_active && !fake_in_rescue; }
@@ -957,6 +959,12 @@ static void test_runtime_control(void)
     fresh();
     bmc_runtime_set_control(runtime_control);
     control_calls = fel_calls = 0;
+    send_control("boot-grow-start", lifecycle.epoch - 1);
+    assert(response[5] && !growing);
+    send_control("boot-grow-start", lifecycle.epoch);
+    assert(!response[5] && growing && !lifecycle.armed);
+    send_control("boot-grow-done", lifecycle.epoch);
+    assert(!response[5] && !growing && !lifecycle.armed);
     send_control("wifi-ap", lifecycle.epoch);
     assert(!response[5] && control_calls == 1);
     assert(!strcmp((char *)&response[24], "{\"state\":\"ready\"}"));
@@ -977,6 +985,8 @@ static void test_runtime_control(void)
     send_control("file-bench", lifecycle.epoch);
     assert(response[5] == 2 && !bench_starts);
     transact(2, lifecycle.epoch);
+    send_control("boot-grow-start", lifecycle.epoch);
+    assert(response[5] && !growing);
     send_control("file-bench", lifecycle.epoch);
     assert(!response[5] && bench_starts == 1 && control_calls == 2);
     send_control("file-bench-status", lifecycle.epoch);
