@@ -322,6 +322,34 @@ static void test_partial_ack(void)
     assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
 }
 
+static void test_pop_gap(void)
+{
+    char reply[2048];
+    two_on_flash();
+    assert(add_peer(3, 180) && add_peer(4, 180));
+    assert(spill_arena_to_flash_locked());
+    rtc_seal();
+    assert(add_peer(5, 180));
+    flash_fault = 'R';
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_FAIL);
+    assert(!flash_fault && !strstr(reply, "\"seq\""));
+    assert(bmc_pass_command("ble-pass-pop 4", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_unread_count() == 5);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, 420) == ESP_OK);
+    assert(strstr(reply, "\"seq\":1") && !strstr(reply, "\"seq\":2"));
+    assert(bmc_pass_command("ble-pass-pop 2", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    const char *pos = reply;
+    for (unsigned i = 1; i <= 5; ++i) {
+        pos = strstr(pos, "\"seq\":");
+        assert(pos && strtoul(pos + 6, NULL, 10) == i);
+        ++pos;
+    }
+    assert(bmc_pass_command("ble-pass-pop 5", reply, sizeof(reply)) == ESP_OK);
+    pass_cold_boot();
+    assert(!bmc_pass_unread_count());
+}
+
 int main(void)
 {
     memset(fake_flash, 0xff, sizeof(fake_flash));
@@ -545,6 +573,7 @@ int main(void)
     test_ring_rotation();
     test_ack_read_errors();
     test_partial_ack();
+    test_pop_gap();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }

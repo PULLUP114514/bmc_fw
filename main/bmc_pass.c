@@ -113,6 +113,8 @@ static uint16_t stage_high_water;
 static const esp_partition_t *storage_part;
 static uint32_t storage_total_pages;
 static bool rollback_pending, scan_pending;
+/* A reboot requires a fresh read before any destructive acknowledgement. */
+static uint32_t delivered_seq;
 
 /* A full ring has no free sector. Keep one undo image outside it until the
  * replacement has been read back. Never change the on-flash SPP1 layout. */
@@ -562,6 +564,7 @@ void bmc_pass_init(bool fast_wake)
         unlock_pass();
         return;
     }
+    delivered_seq = 0;
     rollback_pending = !fast_wake;
     if (rtc_valid()) {
         sync_unread_atomic();
@@ -1315,6 +1318,10 @@ static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
 static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capacity)
 {
     if (capacity < 64) return ESP_ERR_INVALID_SIZE;
+    if (ack_seq > delivered_seq) {
+        snprintf(response, capacity, "streetpass ack exceeds delivered range");
+        return ESP_ERR_INVALID_ARG;
+    }
     if (!storage_ready_locked()) return ESP_FAIL;
     esp_err_t err = ack_records_locked(ack_seq);
     rtc_seal();
@@ -1323,6 +1330,8 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
         return err;
     }
 
+    delivered_seq = ack_seq;
+    uint32_t last = ack_seq;
     uint32_t total_unread = rtc_state.arena_records + rtc_state.flash_records;
     int hdr = snprintf(response, capacity, "{\"unread\":%lu,\"items\":[", (unsigned long)total_unread);
     if (hdr <= 0 || (size_t)hdr + 3u > capacity) return ESP_ERR_INVALID_SIZE;
@@ -1335,11 +1344,18 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
         open_storage_partition();
         bmc_pass_flash_page_t *page = storage_part ? malloc(sizeof(*page)) : NULL;
         uint32_t pages = rtc_state.flash_tail_seq - rtc_state.flash_head_seq;
-        for (uint32_t i = 0; page && !full && i < pages; ++i) {
+        if (!page) {
+            snprintf(response, capacity, "streetpass page unavailable");
+            return ESP_FAIL;
+        }
+        for (uint32_t i = 0; !full && i < pages; ++i) {
             uint32_t slot = (rtc_state.flash_head_slot + i) % storage_total_pages;
             if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK ||
-                !page_valid(page))
-                continue;
+                !page_valid(page) || page->page_seq != rtc_state.flash_head_seq + i) {
+                free(page);
+                snprintf(response, capacity, "streetpass page read failed");
+                return ESP_FAIL;
+            }
             size_t off = 0;
             while (off < page->used_bytes) {
                 bmc_pass_rec_t rec;
@@ -1351,6 +1367,7 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
                         break;
                     }
                     first = false;
+                    last = rec.seq;
                 }
                 off += sizeof(bmc_pass_rec_t) + align4(rec.frame_len);
             }
@@ -1368,11 +1385,13 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
             if (!append_json_item(response, capacity, &pos, first, &rec, frame))
                 break;
             first = false;
+            last = rec.seq;
         }
         off += sizeof(bmc_pass_rec_t) + align4(rec.frame_len);
     }
 
     memcpy(response + pos, "]}", 3);
+    delivered_seq = last;
     return ESP_OK;
 }
 
@@ -1524,6 +1543,7 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
                 }
             }
         }
+        delivered_seq = 0;
         rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
         rtc_state.flash_head_slot = 0;
         rtc_state.flash_records = 0;
