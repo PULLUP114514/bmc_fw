@@ -642,9 +642,10 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         portEXIT_CRITICAL(&lock);
         if (unfinished_local && !local && !aborting) return ESP_ERR_INVALID_STATE;
         if (!aborting) err = reserve_assembly();
+        /* Never stop the running D1s or discard a staged image until recovery is durable. */
+        if (err == ESP_OK) err = persist(true);
         if (err == ESP_OK && (local || aborting)) err = bmc_ota_stage_abort();
         if (err == ESP_OK) err = spl_nand_hold();
-        if (err == ESP_OK) err = persist(true);
         if (err == ESP_OK) {
             portENTER_CRITICAL(&lock);
             requested = !aborting;

@@ -285,6 +285,14 @@ int main(void)
     assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_ERR_NO_MEM);
     assert(!mock_hold && !mock_pending && !assembly && !requested);
     fail_staging = false;
+    nvs_fail_commit = true;
+    const char *entries[] = {"ota", "ota-rescue", "ota-bmc", "ota-abort"};
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        assert(app_ota_command(entries[i], msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+        assert(!mock_hold && !mock_slot && !pending && !mock_pending && !requested && !assembly);
+    }
+    nvs_fail_commit = false;
+    puts("BMC-30: failed NVS commit left D1s running, no hold or boot on all OTA entries");
     test_control_fifo();
     app_ota_frame_t hello = {.op=1,.arg=2};
     app_ota_seal(&hello); hello.crc ^= 1; receive(&hello, epoch);
