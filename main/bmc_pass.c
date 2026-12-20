@@ -1679,57 +1679,51 @@ esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *respo
         return err;
     }
 
-    if (!strncmp(request, "ble-pass-block ", 15)) {
+    bool block = !strncmp(request, "ble-pass-block ", 15);
+    if (block || !strncmp(request, "ble-pass-unblock ", 17)) {
+        const char *arg = request + (block ? 15 : 17);
+        bool all = !block && !strcmp(arg, "all");
         uint64_t id = 0;
-        if (!parse_peer_id_hex(request + 15, &id)) {
+        if (!all && !parse_peer_id_hex(arg, &id)) {
             snprintf(response, capacity, "expected 16-hex non-zero peer_id");
             return ESP_ERR_INVALID_ARG;
         }
         lock_pass();
-        if (!is_blocked_locked(id)) {
-            if (rtc_state.blocked_count < BMC_PASS_MAX_BLOCKS) {
-                rtc_state.blocked[rtc_state.blocked_count++] = id;
-                rtc_state.blocked_cursor = rtc_state.blocked_count % BMC_PASS_MAX_BLOCKS;
+        uint64_t next[BMC_PASS_MAX_BLOCKS];
+        memcpy(next, rtc_state.blocked, sizeof(next));
+        uint8_t count = rtc_state.blocked_count, cursor = rtc_state.blocked_cursor;
+        if (all) {
+            memset(next, 0, sizeof(next));
+            count = cursor = 0;
+        } else if (block && !is_blocked_locked(id)) {
+            if (count < BMC_PASS_MAX_BLOCKS) {
+                next[count++] = id;
+                cursor = count % BMC_PASS_MAX_BLOCKS;
             } else {
-                rtc_state.blocked[rtc_state.blocked_cursor] = id;
-                rtc_state.blocked_cursor = (rtc_state.blocked_cursor + 1u) % BMC_PASS_MAX_BLOCKS;
+                next[cursor] = id;
+                cursor = (cursor + 1u) % BMC_PASS_MAX_BLOCKS;
             }
-            (void)save_nvs_blob("blocked", rtc_state.blocked,
-                                rtc_state.blocked_count * sizeof(uint64_t));
+        } else if (!block) {
+            for (uint8_t i = 0; i < count; ++i) {
+                if (next[i] != id) continue;
+                memmove(next + i, next + i + 1, (count - i - 1u) * sizeof(*next));
+                next[--count] = 0;
+                cursor = count % BMC_PASS_MAX_BLOCKS;
+                break;
+            }
         }
-        purge_peer_from_arena_locked(id);
-        rtc_seal();
-        write_status_locked(response, capacity);
-        unlock_pass();
-        return ESP_OK;
-    }
-
-    if (!strncmp(request, "ble-pass-unblock ", 17)) {
-        const char *arg = request + 17;
-        lock_pass();
-        if (!strcmp(arg, "all")) {
-            memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
-            rtc_state.blocked_count = 0;
-            rtc_state.blocked_cursor = 0;
-            (void)save_nvs_blob("blocked", NULL, 0);
-        } else {
-            uint64_t id = 0;
-            if (!parse_peer_id_hex(arg, &id)) {
+        if (count != rtc_state.blocked_count || memcmp(next, rtc_state.blocked, sizeof(next))) {
+            esp_err_t err = save_nvs_blob("blocked", next, count * sizeof(*next));
+            if (err != ESP_OK) {
+                snprintf(response, capacity, "nvs blocked save failed: %d", (int)err);
                 unlock_pass();
-                return ESP_ERR_INVALID_ARG;
+                return err;
             }
-            for (uint8_t i = 0; i < rtc_state.blocked_count; ++i) {
-                if (rtc_state.blocked[i] == id) {
-                    for (uint8_t j = i + 1u; j < rtc_state.blocked_count; ++j)
-                        rtc_state.blocked[j - 1u] = rtc_state.blocked[j];
-                    rtc_state.blocked[--rtc_state.blocked_count] = 0;
-                    rtc_state.blocked_cursor = rtc_state.blocked_count % BMC_PASS_MAX_BLOCKS;
-                    (void)save_nvs_blob("blocked", rtc_state.blocked,
-                                        rtc_state.blocked_count * sizeof(uint64_t));
-                    break;
-                }
-            }
+            memcpy(rtc_state.blocked, next, sizeof(next));
+            rtc_state.blocked_count = count;
+            rtc_state.blocked_cursor = cursor;
         }
+        if (block) purge_peer_from_arena_locked(id);
         rtc_seal();
         write_status_locked(response, capacity);
         unlock_pass();

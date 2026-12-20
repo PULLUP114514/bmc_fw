@@ -441,6 +441,31 @@ static void test_reset_recovery(void)
     }
 }
 
+static void test_block_retry(void)
+{
+    char reply[1024];
+    const char *block = "ble-pass-block 6000000000000001";
+    const char *ops[] = {block, "ble-pass-unblock 6000000000000001", "ble-pass-unblock all"};
+    uint8_t frame[152];
+    make_card(44, 0, 140, 1, frame);
+    stage_and_commit_card(frame, sizeof(frame));
+    assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) == ESP_OK);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+        if (i) assert(bmc_pass_command(block, reply, sizeof(reply)) == ESP_OK);
+        else assert(add_peer(1, 180));
+        fail_key = "blocked";
+        unsigned before = nvs_write_commits;
+        assert(bmc_pass_command(ops[i], reply, sizeof(reply)) == ESP_FAIL);
+        assert(!fail_key && nvs_write_commits == before);
+        assert(rtc_state.blocked_count == !!i && rtc_state.arena_records == !i);
+        assert(bmc_pass_command(ops[i], reply, sizeof(reply)) == ESP_OK);
+        assert(nvs_write_commits == before + 1 && !rtc_state.arena_records);
+        pass_cold_boot();
+        assert(rtc_state.blocked_count == !i);
+    }
+}
+
 int main(void)
 {
     memset(fake_flash, 0xff, sizeof(fake_flash));
@@ -668,6 +693,7 @@ int main(void)
     test_card_owner();
     test_clear_retry();
     test_reset_recovery();
+    test_block_retry();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }
