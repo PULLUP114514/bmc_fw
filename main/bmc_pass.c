@@ -1209,22 +1209,21 @@ static void purge_peer_from_arena_locked(uint64_t peer_id)
     }
 }
 
-static void ack_records_locked(uint32_t ack_seq)
+static esp_err_t ack_records_locked(uint32_t ack_seq)
 {
-    if (!ack_seq) return;
+    if (!ack_seq) return ESP_OK;
 
     /* 1. Retire acknowledged flash pages / records. */
     if (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
         open_storage_partition();
         bmc_pass_flash_page_t *page = storage_part ? malloc(sizeof(*page)) : NULL;
-        while (page && rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
+        if (!page) return ESP_FAIL;
+        while (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
             uint32_t slot = rtc_state.flash_head_slot;
-            if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK ||
-                !page_valid(page)) {
-                (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
-                rtc_state.flash_head_slot = (slot + 1u) % storage_total_pages;
-                rtc_state.flash_head_seq++;
-                continue;
+            esp_err_t err = esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page));
+            if (err != ESP_OK || !page_valid(page) || page->page_seq != rtc_state.flash_head_seq) {
+                free(page);
+                return err != ESP_OK ? err : ESP_ERR_INVALID_CRC;
             }
             size_t off = 0;
             uint16_t acked_cnt = 0;
@@ -1237,11 +1236,15 @@ static void ack_records_locked(uint32_t ack_seq)
             }
             if (!acked_cnt) break;
             if (off >= page->used_bytes) {
+                err = esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
+                if (err != ESP_OK) {
+                    free(page);
+                    return err;
+                }
                 if (rtc_state.flash_records >= page->rec_count)
                     rtc_state.flash_records -= page->rec_count;
                 else
                     rtc_state.flash_records = 0;
-                (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
                 rtc_state.flash_head_slot = (slot + 1u) % storage_total_pages;
                 rtc_state.flash_head_seq++;
             } else {
@@ -1284,6 +1287,7 @@ static void ack_records_locked(uint32_t ack_seq)
         rtc_state.arena_used = (uint16_t)remain;
         rtc_state.arena_records = rtc_state.arena_records > removed ? (rtc_state.arena_records - removed) : 0;
     }
+    return ESP_OK;
 }
 
 static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
@@ -1312,8 +1316,12 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
 {
     if (capacity < 64) return ESP_ERR_INVALID_SIZE;
     if (!storage_ready_locked()) return ESP_FAIL;
-    ack_records_locked(ack_seq);
+    esp_err_t err = ack_records_locked(ack_seq);
     rtc_seal();
+    if (err != ESP_OK) {
+        snprintf(response, capacity, "streetpass ack failed");
+        return err;
+    }
 
     uint32_t total_unread = rtc_state.arena_records + rtc_state.flash_records;
     int hdr = snprintf(response, capacity, "{\"unread\":%lu,\"items\":[", (unsigned long)total_unread);
