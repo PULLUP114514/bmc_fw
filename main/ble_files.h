@@ -28,6 +28,27 @@ static inline bool ble_dispimg_file(const uint8_t *path, size_t len)
     return true;
 }
 
+/* MKDIR names one child of an existing directory. Reject ambiguous components. */
+static inline bool ble_mkdir_path(const uint8_t *path, size_t len)
+{
+    if (len < 2 || path[0] != '/') return false;
+    size_t start = 1;
+    bool nonblank = false;
+    for (size_t i = 1; i <= len; ++i) {
+        if (i < len && path[i] != '/') {
+            if (path[i] < 32 || path[i] == 127 || path[i] == '\\') return false;
+            if (path[i] != ' ') nonblank = true;
+            continue;
+        }
+        size_t n = i - start;
+        if (!nonblank || (n == 1 && path[start] == '.') ||
+            (n == 2 && !memcmp(path + start, "..", 2))) return false;
+        start = i + 1;
+        nonblank = false;
+    }
+    return true;
+}
+
 static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t id)
 {
     uint32_t fields[8];
@@ -40,6 +61,8 @@ static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t 
     if (*path != '/' || memchr(path, 0, fields[7])) return false;
     size_t extra = size - sizeof(fields) - fields[7];
     bool zero_offset = fields[4] == 0 && fields[5] == 0;
+    if (op == 5)
+        return zero_offset && !fields[6] && !extra && ble_mkdir_path(path, fields[7]);
     if (op == 19)
         return zero_offset && fields[7] == 1 && fields[6] == extra && (extra == 0 || extra == 2);
     const char profile[] = "/root/.epass/wifi.conf";

@@ -21,8 +21,23 @@ class BleReadFilesTest(unittest.TestCase):
                 return bool(gate(frm, len(frm), device_id))
             for op in (1, 2, 4, 9, 10, 12, 13, 14):
                 self.assertTrue(allowed(op, count=119 if op in (2, 4) else 0))
-            for op in (3, 5, 6, 7, 8, 11, 15, 16, 255):
+            for op in (3, 6, 7, 8, 11, 15, 16, 255):
                 self.assertFalse(allowed(op))
+            folder = "/sd/相册/冬天 01".encode()
+            for path in (b"/photos", b"/root/.config", folder, b"/" + b"dir/" * 478 + b"abc"):
+                self.assertTrue(allowed(5, path), path)
+            for path in (b"/", b"relative", b"/root/", b"//a", b"/a//b", b"/.", b"/..",
+                         b"/root/./a", b"/sd/../a", b"/a/   ", b"/a\\b", b"/a\x00b", b"/x\ny",
+                         b"/a\x7f", b"/" + b"dir/" * 478 + b"abcd"):
+                self.assertFalse(allowed(5, path), path)
+            self.assertFalse(allowed(5, folder, offset=1))
+            self.assertFalse(allowed(5, folder, offset=2**32))
+            self.assertFalse(allowed(5, folder, count=1))
+            self.assertFalse(allowed(5, folder, extra=b"x"))
+            self.assertFalse(allowed(5, folder, count=1, extra=b"x"))
+            self.assertFalse(allowed(5, folder, device_id=8))
+            for op in (3, 6, 7, 8, 11):
+                self.assertFalse(allowed(op, folder))
             self.assertFalse(allowed(10, b"/dispimg"))
             self.assertFalse(allowed(10, offset=1))
             self.assertTrue(allowed(2, b"/assets/" + b"a" * 500, 1916, 2**40))

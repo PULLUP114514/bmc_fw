@@ -326,6 +326,8 @@ Next BMC 的同一 GATT 服务额外提供 `0008`（写请求分片）及 `0009`
 
 普通文件不超过 65536 B 时，Android 通过 BLE 使用目标同目录下的逻辑临时名 `.epass-upload-<1 至 16 位小写十六进制数>`。BLE 仅允许对该临时名称执行排他创建、分块写入、清理及改名（11/3/6/7），每次写入的结束位置不得超过 65536 B，目标文件名须在同一目录内。先分块回读核对，再改名发布。此外允许删除 `/dispimg/<非隐藏单层文件名>`（配合 `reload_assets` 刷新扩列图）以及忘记网络时删除固定路径 `/root/.epass/wifi.conf`。大文件继续走 Wi-Fi。
 
+操作 5（`mkdir`）通过已认证的 BLE 文件通道在已有目录下新建一个文件夹，无需启动热点。请求只携带目标绝对路径，offset 和 count 均为 0，不带额外数据。路径不能是根目录，不能包含空路径段、纯空格路径段、`.`、`..`、反斜杠或 ASCII 控制字符。Linux 端不递归创建父目录，遇到同名文件或目录返回 `EEXIST`。
+
 操作 19 的路径固定为 `/`，offset 为 0。空请求读取设置，写请求的两个字节为字段编号和值，count 等于载荷字节数。`epnfiles` 通过本地 IPC 23 与运行中的主界面通信。响应按字段编号依次返回 8 个字节，具体范围见 [IPC 设置接口](../../drm_app_neo/docs/ipc_reference.md#settings-子模块)。此操作不传递任意命令。
 
 擦身通信的管理命令使用加密控制特征。`ble-pass-status` 返回总开关 `enabled`、用户是否已确认提醒 `confirmed` 和是否已有名片 `configured`。首次打开总开关时，客户端显示提醒，用户接受后发送 `ble-pass-enable on confirm`。之后用 `ble-pass-enable off` 或 `ble-pass-enable on`。BMC 在 NVS 中保留开关和确认状态，`ble-pass-reset` 恢复为未确认且关闭，`ble-pass-clear` 仅清空名册。只有总开关开启且有名片时才允许收发。
