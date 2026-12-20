@@ -116,7 +116,7 @@ static void check(size_t n)
 {
     boot_logo_info_t i;
     assert(boot_logo_get(&i)==ESP_OK && i.gzip_len==n);
-    if (!n) { assert(!slot_seen && i.egon_len==sizeof(base) &&
+    if (!n) { assert(!slot_seen && !i.gzip_crc32 && i.egon_len==sizeof(base) &&
                      i.egon_checksum==egonsum(base,sizeof(base))+bootinfo_sum); return; }
     uint8_t virtual[0x1e000]={0};
     assert(slot_seen && payload && i.gzip_crc32 == crc32(0,payload,n));
@@ -141,6 +141,19 @@ int main(int argc, char **argv)
     bootinfo_sum--;
     assert(reboot()==ESP_OK); check(65536);
     memcpy(snapshot,flash,sizeof(flash));
+    /* Corrupt a compressed byte, preserving the record, header and ISIZE.
+     * An older valid bank must not silently replace the user's last choice. */
+    assert(upload(65536,false)==ESP_OK && slot_seen==2);
+    flash[BANK_SIZE + SECTOR + 65536 - 12] ^= 1;
+    assert(reboot()==ESP_OK); check(0);
+    bootinfo_sum++;
+    assert(reboot()==ESP_OK); check(0);
+    bootinfo_sum--;
+    assert(upload(0,false)==ESP_OK);
+    assert(reboot()==ESP_OK); check(0);
+    assert(upload(65536,false)==ESP_OK);
+    assert(reboot()==ESP_OK); check(65536);
+    memcpy(flash,snapshot,sizeof(flash)); assert(reboot()==ESP_OK); check(65536);
     f=fopen(argv[2],"rb"); assert(f);
     size_t wrong_len=fread(asset,1,sizeof(asset),f); fclose(f);
     assert(upload(wrong_len,false)==ESP_ERR_INVALID_ARG);
