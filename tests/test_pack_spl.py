@@ -67,7 +67,7 @@ class PackSplTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack_spl.pack_spls(images)
 
-    def test_cli_preserves_output_on_failure_and_prints_offset(self):
+    def test_cli_preserves_output_and_never_recommends_a_flash_address(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "sunxi-spl.bin"
             output = Path(directory) / "partition.bin"
@@ -79,8 +79,14 @@ class PackSplTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"existing")
             source.write_bytes(make_spl())
             result = subprocess.run(command + ["--partition-offset", "0x280000"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output.read_bytes(), b"existing")
+            result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("0x280000", result.stdout)
+            self.assertIn("Do not flash", result.stdout)
+            self.assertIn("boot_logo", result.stdout)
+            self.assertNotIn("0x320000", result.stdout)
+            self.assertNotIn("Flash this", result.stdout)
             self.assertIn("2 occupied slot(s)", result.stdout)
             self.assertIn("slot 1:", result.stdout)
             self.assertEqual(output.read_bytes(), pack_spl.pack_spls([source.read_bytes()]))
