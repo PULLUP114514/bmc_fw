@@ -38,6 +38,7 @@ typedef enum {
     BMC_PASS_RF_L1  = 1,
     BMC_PASS_RF_L2  = 2,
     BMC_PASS_RF_L3  = 3,
+    BMC_PASS_RF_PARTIAL = 4, /* Poll result only, never a policy target. */
 } bmc_pass_rf_tier_t;
 
 uint16_t bmc_pass_crc16(const uint8_t *data, size_t len);
@@ -98,6 +99,11 @@ bool bmc_pass_ingest_ext_disc(const uint8_t addr[7], uint8_t sid, uint8_t data_s
 /* Compute desired RF tier when D1s is awake. */
 bmc_pass_rf_tier_t bmc_pass_compute_rf_tier(bool app_ready, bool ble_connected,
                                             bool high_throughput_busy);
+/* Publish the GAP readback and errors together after both operations. */
+void bmc_pass_set_rf_status(bmc_pass_rf_tier_t target, bool adv_active, bool scan_active,
+                            int adv_err, int scan_err);
+bool bmc_pass_scan_active(void);
+/* For callers that have already applied the full tier. */
 void bmc_pass_set_rf_tier(bmc_pass_rf_tier_t tier);
 bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void);
 

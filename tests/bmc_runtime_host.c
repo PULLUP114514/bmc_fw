@@ -8,11 +8,11 @@ __asm__(".global _binary_fr4_end\n.set _binary_fr4_end, _binary_fr4_start + 2000
 
 bool bmc_mainsys_enabled(void) { return mainsys; }
 static bool mock_ap, mock_sta, mock_ble;
-static bmc_pass_rf_tier_t mock_tier;
+static bool mock_scan;
 bool bmc_link_ap_active(void) { return mock_ap; }
 bool bmc_link_active(void) { return mock_ap || mock_sta; }
 bool ble_debug_connected(void) { return mock_ble; }
-bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void) { return mock_tier; }
+bool bmc_pass_scan_active(void) { return mock_scan; }
 esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capacity)
 {
     if (strcmp(cmd, "net-info")) return ESP_ERR_INVALID_ARG;
@@ -243,9 +243,9 @@ static void test_load_and_runtime(void)
     transact(2, lifecycle.epoch);
     assert(bmc_runtime_sample_load() == 0);
     mock_ble = true;
-    mock_tier = BMC_PASS_RF_L2;
+    mock_scan = true;
     assert(bmc_runtime_sample_load() == (BAT_LOAD_BLE | BAT_LOAD_SCAN));
-    mock_tier = BMC_PASS_RF_L3;
+    mock_scan = false;
     mock_sta = true;
     assert(bmc_runtime_sample_load() == (BAT_LOAD_STA | BAT_LOAD_BLE));
     mock_sta = mock_ble = false;
@@ -260,7 +260,7 @@ static void test_load_and_runtime(void)
     assert(bmc_runtime_sample_load() == BAT_LOAD_APP_OFF);
     fake_core = 0;
     mock_ap = false;
-    mock_tier = BMC_PASS_RF_OFF;
+    mock_scan = false;
     bmc_files_set_stream_session(0);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3656, .vbat_filt_mv = 3656,
         .soc_pct = 60, .estimated_ma = 340, .time_to_empty_s = 9586};

@@ -147,8 +147,7 @@ unsigned bmc_runtime_sample_load(void)
     if (bmc_link_ap_active()) flags |= BAT_LOAD_AP;
     else if (bmc_link_active()) flags |= BAT_LOAD_STA;
     if (ble_debug_connected()) flags |= BAT_LOAD_BLE;
-    bmc_pass_rf_tier_t tier = bmc_pass_get_rf_tier();
-    if (tier == BMC_PASS_RF_L1 || tier == BMC_PASS_RF_L2) flags |= BAT_LOAD_SCAN;
+    if (bmc_pass_scan_active()) flags |= BAT_LOAD_SCAN;
     bool streaming;
     if (bmc_files_activity(&streaming)) flags |= streaming ? BAT_LOAD_STREAM : BAT_LOAD_FILE;
     return flags;

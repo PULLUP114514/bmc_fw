@@ -338,6 +338,8 @@ Next BMC 的同一 GATT 服务额外提供 `0008`（写请求分片）及 `0009`
 
 擦身通信的管理命令使用加密控制特征。`ble-pass-status` 返回总开关 `enabled`、用户是否已确认提醒 `confirmed` 和是否已有名片 `configured`。首次打开总开关时，客户端显示提醒，用户接受后发送 `ble-pass-enable on confirm`。之后用 `ble-pass-enable off` 或 `ble-pass-enable on`。BMC 在 NVS 中保留开关和确认状态，`ble-pass-reset` 恢复为未确认且关闭，`ble-pass-clear` 仅清空名册。只有总开关开启且有名片时才允许收发。
 
+`ble-pass-status` 的射频字段来自最近一次轮询。目标档位 `rf_target` 为 `L1`、`L2`、`L3` 或 `off`。前两档同时开启广播和扫描，后两档均要求停止。布尔值 `rf_adv` 和 `rf_scan` 是操作后从 NimBLE 读回的广播和扫描活动状态。`rf_adv_err`、`rf_scan_err` 分别保存本轮错误码，成功为 0。操作返回成功但活动状态不符时报告 `BLE_HS_EAGAIN`。两侧均生效时，`rf` 等于目标档位。任何一侧失败时，`rf` 为 `partial`，客户端可用两个活动标志区分仍在广播或扫描的情形。固件按 200 毫秒的最小间隔重试未生效的一侧，恢复后清除对应错误。
+
 `ble-pass-mode auto|awake` 只改广播策略。`ble-pass-read <字节偏移>` 返回总长度、空格和至多 108 字节的 Base64 编码分片。写入按偏移发送 `ble-pass-put <偏移> b64:<分片>`，用 `ble-pass-commit <总长度>` 提交并回读核对。提交不改变总开关和策略。名册由 Linux 主界面从 BMC 同步，手机读取已有的 `/root/.epass/streetpass/inbox.jsonl`。
 
 ## 系统软件包管理

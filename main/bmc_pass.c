@@ -102,6 +102,10 @@ static bool pass_initialized;
 static bool tx_dirty = true;
 static _Atomic uint32_t cached_unread;
 static _Atomic int current_rf_tier;
+static atomic_bool rf_scan_active;
+static bmc_pass_rf_tier_t rf_target;
+static bool rf_adv_active;
+static int rf_adv_err, rf_scan_err;
 static atomic_bool flight_mode;
 
 bool bmc_flight_mode(void)
@@ -1119,9 +1123,31 @@ bmc_pass_rf_tier_t bmc_pass_compute_rf_tier(bool app_ready, bool ble_connected,
     return BMC_PASS_RF_L1;
 }
 
+void bmc_pass_set_rf_status(bmc_pass_rf_tier_t target, bool adv_active, bool scan_active,
+                            int adv_err, int scan_err)
+{
+    bool expected = target == BMC_PASS_RF_L1 || target == BMC_PASS_RF_L2;
+    bool applied = !adv_err && !scan_err && adv_active == expected && scan_active == expected;
+    /* Keep status replies consistent without holding the pass lock across GAP calls. */
+    lock_pass();
+    rf_target = target;
+    rf_adv_active = adv_active;
+    rf_adv_err = adv_err;
+    rf_scan_err = scan_err;
+    atomic_store(&rf_scan_active, scan_active);
+    atomic_store(&current_rf_tier, applied ? target : BMC_PASS_RF_PARTIAL);
+    unlock_pass();
+}
+
+bool bmc_pass_scan_active(void)
+{
+    return atomic_load(&rf_scan_active);
+}
+
 void bmc_pass_set_rf_tier(bmc_pass_rf_tier_t tier)
 {
-    atomic_store(&current_rf_tier, (int)tier);
+    bool active = tier == BMC_PASS_RF_L1 || tier == BMC_PASS_RF_L2;
+    bmc_pass_set_rf_status(tier, active, active, 0, 0);
 }
 
 bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void)
@@ -1140,6 +1166,7 @@ static const char *rf_tier_name(bmc_pass_rf_tier_t t)
     case BMC_PASS_RF_L1: return "L1";
     case BMC_PASS_RF_L2: return "L2";
     case BMC_PASS_RF_L3: return "L3";
+    case BMC_PASS_RF_PARTIAL: return "partial";
     default:             return "off";
     }
 }
@@ -1230,7 +1257,7 @@ static void write_status_locked(char *response, size_t capacity)
         format_peer_id(read_peer_id(rtc_state.own_frame), pid);
     uint32_t flash_pages = rtc_state.flash_tail_seq > rtc_state.flash_head_seq ?
                            (rtc_state.flash_tail_seq - rtc_state.flash_head_seq) : 0;
-    snprintf(response, capacity,
+    int n = snprintf(response, capacity,
              "{\"mode\":\"%s\",\"configured\":%s,\"enabled\":%s,\"confirmed\":%s,"
              "\"peer_id\":\"%s\",\"rf\":\"%s\","
              "\"unread\":%lu,\"rtc_records\":%lu,\"flash_records\":%lu,"
@@ -1246,6 +1273,15 @@ static void write_status_locked(char *response, size_t capacity)
              (unsigned long)flash_pages,
              (unsigned long)(rtc_state.pocket_elapsed_ms / 1000u),
              (unsigned)rtc_state.blocked_count);
+    if (n <= 0 || (size_t)n >= capacity) return;
+    /* Some diagnostic callers provide only enough space for the original status. */
+    size_t left = capacity - (size_t)n + 1;
+    int added = snprintf(response + n - 1, left,
+                         ",\"rf_target\":\"%s\",\"rf_adv\":%s,\"rf_scan\":%s,"
+                         "\"rf_adv_err\":%d,\"rf_scan_err\":%d}",
+                         rf_tier_name(rf_target), rf_adv_active ? "true" : "false",
+                         bmc_pass_scan_active() ? "true" : "false", rf_adv_err, rf_scan_err);
+    if (added < 0 || (size_t)added >= left) memcpy(response + n - 1, "}", 2);
 }
 
 static esp_err_t set_pass_option_locked(const char *key, uint8_t *setting, uint8_t value,
