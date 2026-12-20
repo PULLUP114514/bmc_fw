@@ -69,13 +69,18 @@ static inline bool ble_file_request(const uint8_t *frame, size_t size, uint32_t 
     if (op == 6 && ((fields[7] == sizeof(profile) - 1 && !memcmp(path, profile, sizeof(profile) - 1)) ||
                     ble_dispimg_file(path, fields[7])))
         return zero_offset && !extra && !fields[6];
-    if (op == 3 || op == 6 || op == 7 || op == 11) {
+    /* 20 binds one target during exclusive create. 21/22 can only commit
+     * or cancel that upload, never name a different target. */
+    if (op == 3 || op == 6 || op == 7 || op == 11 || (op >= 20 && op <= 22)) {
         size_t dir;
         if (!ble_upload_path(path, fields[7], &dir) || fields[6] != extra) return false;
         if (op == 3) return extra && !fields[5] && fields[4] <= 65536u - extra;
         if (!zero_offset) return false;
-        if (op != 7) return !extra;
+        if (op >= 20 && !ble_mkdir_path(path, fields[7])) return false;
+        if (op != 7 && op != 20) return !extra;
         const uint8_t *dest = path + fields[7];
+        if (op == 20 && (!ble_mkdir_path(dest, extra) || ble_upload_path(dest, extra, &dir)))
+            return false;
         return extra > dir && !memcmp(path, dest, dir) && !memchr(dest, 0, extra) &&
                !memchr(dest + dir, '/', extra - dir);
     }

@@ -5,6 +5,7 @@
 #include "../bootloader_components/bmc_rescue/power_key.h"
 
 enum { BMC_OP_CHARGE_DONE = 9 };
+enum { BMC_SHUTDOWN_DELAY_MS = 300 };
 
 enum bmc_app_state { BMC_APP_RECOVERY, BMC_APP_RUNNING, BMC_APP_STOPPING, BMC_APP_OFF };
 struct bmc_lifecycle {

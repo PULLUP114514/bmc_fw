@@ -144,6 +144,9 @@ esp_err_t boot_logo_init(const uint8_t *base, size_t size)
     if (err != ESP_OK) return err;
     /* Older full-panel records remain available in flash until replaced. */
     if (le32(mapped[active_bank] + r->gzip_len - 4) != BOOT_LOGO_RAW_SIZE) return ESP_OK;
+    /* The record CRC covers only metadata. Check the mapped bytes before
+     * publishing either the original or a rebound eGON checksum. */
+    if (esp_rom_crc32_le(0, mapped[active_bank], r->gzip_len) != r->gzip_crc32) return ESP_OK;
     if (r->base_len == base_len && r->base_checksum == base_checksum &&
         !memcmp(r->firmware, esp_app_get_description()->app_elf_sha256, sizeof(r->firmware))) {
         if (r->egon_len != ((base_len + r->gzip_len + 1023u) & ~1023u)) return ESP_ERR_INVALID_SIZE;

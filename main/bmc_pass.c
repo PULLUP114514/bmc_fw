@@ -20,6 +20,7 @@
 
 #define BMC_PASS_RTC_MAGIC  0x53504155u /* "SPAU" */
 enum { PASS_UNCONFIRMED, PASS_DISABLED, PASS_ENABLED };
+enum { CLEAR_NONE, CLEAR_RECORDS, CLEAR_ALL };
 #define BMC_PASS_PAGE_MAGIC 0x31505053u /* "SPP1" */
 #define BMC_PASS_PAGE_SIZE  4096u
 #define BMC_PASS_PAGE_DATA  4080u
@@ -76,6 +77,7 @@ typedef struct {
     uint8_t  activation;
     uint16_t own_len;
     uint16_t arena_used;
+    uint8_t  pending_clear;  /* former padding, retained across deep sleep */
     uint32_t arena_records;
     uint32_t flash_records;
     uint32_t pocket_elapsed_ms;
@@ -100,6 +102,10 @@ static bool pass_initialized;
 static bool tx_dirty = true;
 static _Atomic uint32_t cached_unread;
 static _Atomic int current_rf_tier;
+static atomic_bool rf_scan_active;
+static bmc_pass_rf_tier_t rf_target;
+static bool rf_adv_active;
+static int rf_adv_err, rf_scan_err;
 static atomic_bool flight_mode;
 
 bool bmc_flight_mode(void)
@@ -109,9 +115,23 @@ bool bmc_flight_mode(void)
 
 static uint8_t stage_buf[BMC_PASS_MAX_FRAME];
 static uint16_t stage_high_water;
+static uint16_t stage_expected;
+static uint64_t stage_owner;
 
 static const esp_partition_t *storage_part;
 static uint32_t storage_total_pages;
+static bool rollback_pending, scan_pending;
+/* A reboot requires a fresh read before any destructive acknowledgement. */
+static uint32_t delivered_seq;
+
+/* A full ring has no free sector. Keep one undo image outside it until the
+ * replacement has been read back. Never change the on-flash SPP1 layout. */
+typedef struct {
+    uint32_t slot;
+    bmc_pass_flash_page_t page;
+} pass_undo_t;
+
+static esp_err_t save_nvs_blob(const char *key, const void *data, size_t len);
 
 static size_t align4(size_t n)
 {
@@ -346,6 +366,71 @@ static void open_storage_partition(void)
     }
 }
 
+static bool write_page_verified(uint32_t slot, const bmc_pass_flash_page_t *page)
+{
+    size_t base = slot * BMC_PASS_PAGE_SIZE;
+    if (esp_partition_erase_range(storage_part, base, BMC_PASS_PAGE_SIZE) != ESP_OK ||
+        esp_partition_write(storage_part, base, page, sizeof(*page)) != ESP_OK)
+        return false;
+    uint8_t buf[256];
+    for (size_t i = 0; i < sizeof(*page); i += sizeof(buf)) {
+        if (esp_partition_read(storage_part, base + i, buf, sizeof(buf)) != ESP_OK ||
+            memcmp(buf, (const uint8_t *)page + i, sizeof(buf))) return false;
+    }
+    return true;
+}
+
+static bool restore_undo_locked(void)
+{
+    if (!rollback_pending) return true;
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("ble_pass", NVS_READONLY, &nvs);
+    if (err == ESP_OK) {
+        size_t size = 0;
+        err = nvs_get_blob(nvs, "page_undo", NULL, &size);
+        if (err == ESP_OK) {
+            pass_undo_t *undo = size == sizeof(*undo) ? malloc(size) : NULL;
+            open_storage_partition();
+            bool ok = undo && nvs_get_blob(nvs, "page_undo", undo, &size) == ESP_OK &&
+                size == sizeof(*undo) && undo->slot < storage_total_pages &&
+                page_valid(&undo->page) && write_page_verified(undo->slot, &undo->page);
+            free(undo);
+            nvs_close(nvs);
+            if (!ok || save_nvs_blob("page_undo", NULL, 0) != ESP_OK) return false;
+            rollback_pending = false;
+            return true;
+        }
+        nvs_close(nvs);
+    }
+    if (err != ESP_ERR_NVS_NOT_FOUND) return false;
+    rollback_pending = false;
+    return true;
+}
+
+static bool replace_page_locked(uint32_t slot, uint32_t seq, const bmc_pass_flash_page_t *page,
+                                uint16_t *old_count)
+{
+    pass_undo_t *undo = malloc(sizeof(*undo));
+    if (!undo) return false;
+    undo->slot = slot;
+    bool valid = esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, &undo->page,
+                                    sizeof(undo->page)) == ESP_OK &&
+                 page_valid(&undo->page) && undo->page.page_seq == seq;
+    if (valid) {
+        *old_count = undo->page.rec_count;
+        rollback_pending = true;
+        valid = save_nvs_blob("page_undo", undo, sizeof(*undo)) == ESP_OK;
+    }
+    free(undo);
+    if (!valid) return false;
+    if (!write_page_verified(slot, page) || save_nvs_blob("page_undo", NULL, 0) != ESP_OK) {
+        (void)restore_undo_locked();
+        return false;
+    }
+    rollback_pending = false;
+    return true;
+}
+
 static void recover_flash_ring_on_cold_boot(void)
 {
     open_storage_partition();
@@ -353,7 +438,8 @@ static void recover_flash_ring_on_cold_boot(void)
     rtc_state.flash_tail_seq = 0;
     rtc_state.flash_head_slot = 0;
     rtc_state.flash_records = 0;
-    if (!storage_part || !storage_total_pages) return;
+    scan_pending = storage_part && storage_total_pages;
+    if (!scan_pending || !restore_undo_locked()) return;
 
     bmc_pass_flash_page_t *page = malloc(sizeof(*page));
     if (!page) return;
@@ -364,8 +450,10 @@ static void recover_flash_ring_on_cold_boot(void)
     uint32_t max_rec_seq = 0;
 
     for (uint32_t slot = 0; slot < storage_total_pages; ++slot) {
-        if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK)
-            continue;
+        if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK) {
+            free(page);
+            return;
+        }
         if (!page_valid(page)) continue;
         if (page->page_seq < min_seq) {
             min_seq = page->page_seq;
@@ -384,6 +472,7 @@ static void recover_flash_ring_on_cold_boot(void)
     }
     free(page);
 
+    scan_pending = false;
     if (max_seq > 0 && min_seq <= max_seq && (max_seq - min_seq + 1u) <= storage_total_pages) {
         rtc_state.flash_head_seq = min_seq;
         rtc_state.flash_tail_seq = max_seq + 1u;
@@ -394,11 +483,27 @@ static void recover_flash_ring_on_cold_boot(void)
     }
 }
 
+static bool storage_ready_locked(void)
+{
+    if (scan_pending) {
+        recover_flash_ring_on_cold_boot();
+        rtc_seal();
+    }
+    return !scan_pending && restore_undo_locked();
+}
+
 static void load_nvs_config(void)
 {
     nvs_handle_t nvs;
     if (nvs_open("ble_pass", NVS_READONLY, &nvs) != ESP_OK) return;
 
+    esp_err_t err = nvs_get_u8(nvs, "pending_clear", &rtc_state.pending_clear);
+    if ((err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) ||
+        rtc_state.pending_clear == CLEAR_ALL) {
+        /* Do not publish a mixture of new and old settings while recovering. */
+        nvs_close(nvs);
+        return;
+    }
     uint8_t m = BMC_PASS_AUTO;
     if (nvs_get_u8(nvs, "mode", &m) == ESP_OK && (m == BMC_PASS_AUTO || m == BMC_PASS_AWAKE))
         rtc_state.mode = m;
@@ -456,6 +561,64 @@ static esp_err_t save_nvs_blob(const char *key, const void *data, size_t len)
     return err;
 }
 
+static esp_err_t reset_settings_locked(void)
+{
+    esp_err_t err = save_nvs_u8("activation", PASS_UNCONFIRMED);
+    if (err == ESP_OK) err = save_nvs_u8("mode", BMC_PASS_AUTO);
+    if (err == ESP_OK) err = save_nvs_blob("card", NULL, 0);
+    if (err == ESP_OK) err = save_nvs_blob("blocked", NULL, 0);
+    if (err != ESP_OK) return err;
+
+    rtc_state.mode = BMC_PASS_AUTO;
+    rtc_state.activation = PASS_UNCONFIRMED;
+    stage_high_water = stage_expected = 0;
+    rtc_state.own_len = 0;
+    memset(rtc_state.own_frame, 0, sizeof(rtc_state.own_frame));
+    memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
+    rtc_state.blocked_count = 0;
+    rtc_state.blocked_cursor = 0;
+    rtc_state.pocket_elapsed_ms = 0;
+    tx_dirty = true;
+    return ESP_OK;
+}
+
+/* The NVS intent outlives an interrupted sector erase. Check every SPP1
+ * header, including orphaned pages left by older firmware. */
+static esp_err_t finish_clear_locked(void)
+{
+    if (!rtc_state.pending_clear) return ESP_OK;
+    if (rtc_state.pending_clear > CLEAR_ALL) return ESP_ERR_INVALID_STATE;
+    if (!storage_ready_locked()) return ESP_FAIL;
+    open_storage_partition();
+    if (!storage_part && rtc_state.flash_records) return ESP_FAIL;
+    for (uint32_t slot = 0; slot < storage_total_pages; ++slot) {
+        size_t base = slot * BMC_PASS_PAGE_SIZE;
+        uint32_t magic;
+        esp_err_t err = esp_partition_read(storage_part, base, &magic, sizeof(magic));
+        if (err != ESP_OK) return err;
+        if (magic != BMC_PASS_PAGE_MAGIC) continue;
+        err = esp_partition_erase_range(storage_part, base, BMC_PASS_PAGE_SIZE);
+        if (err != ESP_OK) return err;
+    }
+    if (rtc_state.pending_clear == CLEAR_ALL) {
+        esp_err_t err = reset_settings_locked();
+        if (err != ESP_OK) return err;
+    }
+    delivered_seq = 0;
+    rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
+    rtc_state.flash_head_slot = 0;
+    rtc_state.flash_records = 0;
+    rtc_state.arena_used = 0;
+    rtc_state.arena_records = 0;
+    memset(rtc_state.cooldown, 0, sizeof(rtc_state.cooldown));
+    rtc_state.cd_cursor = 0;
+    rtc_seal();
+    esp_err_t err = save_nvs_u8("pending_clear", 0);
+    if (err == ESP_OK) rtc_state.pending_clear = 0;
+    rtc_seal();
+    return err;
+}
+
 static void lock_pass(void)
 {
     if (pass_lock) xSemaphoreTake(pass_lock, portMAX_DELAY);
@@ -474,6 +637,9 @@ void bmc_pass_init(bool fast_wake)
         unlock_pass();
         return;
     }
+    delivered_seq = 0;
+    stage_high_water = stage_expected = 0;
+    rollback_pending = !fast_wake;
     if (rtc_valid()) {
         sync_unread_atomic();
         if (!fast_wake) open_storage_partition();
@@ -481,6 +647,7 @@ void bmc_pass_init(bool fast_wake)
         memset(&rtc_state, 0, sizeof(rtc_state));
         rtc_state.mode = BMC_PASS_AUTO;
         rtc_state.next_seq = 1u;
+        rollback_pending = true;
         load_nvs_config();
         recover_flash_ring_on_cold_boot();
         rtc_seal();
@@ -493,6 +660,8 @@ void bmc_pass_init(bool fast_wake)
         }
         rtc_seal();
     }
+    if (finish_clear_locked() != ESP_OK)
+        ESP_LOGW(TAG, "streetpass clear pending, retry required");
     atomic_store(&flight_mode, rtc_state.flight != 0);
     tx_dirty = true;
     pass_initialized = true;
@@ -542,7 +711,7 @@ esp_err_t bmc_set_flight_mode(bool enabled)
 
 static bool pass_enabled_locked(void)
 {
-    return rtc_state.activation == PASS_ENABLED &&
+    return !rtc_state.pending_clear && rtc_state.activation == PASS_ENABLED &&
            rtc_state.own_len >= BMC_PASS_MIN_FRAME && !rtc_state.flight;
 }
 
@@ -682,45 +851,30 @@ static bool spill_arena_to_flash_locked(void)
         return false;
     }
 
-    if (rtc_state.flash_tail_seq == 0) {
-        rtc_state.flash_head_seq = 1u;
-        rtc_state.flash_tail_seq = 1u;
-        rtc_state.flash_head_slot = 0;
-    }
-
     uint32_t active_pages = rtc_state.flash_tail_seq - rtc_state.flash_head_seq;
     uint32_t slot = (rtc_state.flash_head_slot + active_pages) % storage_total_pages;
-
-    /* If flash ring is full, retire the oldest flash page first. */
-    if (active_pages >= storage_total_pages) {
-        bmc_pass_flash_page_t *old = malloc(sizeof(*old));
-        if (old && esp_partition_read(storage_part, rtc_state.flash_head_slot * BMC_PASS_PAGE_SIZE,
-                                      old, sizeof(*old)) == ESP_OK && page_valid(old)) {
-            if (rtc_state.flash_records >= old->rec_count)
-                rtc_state.flash_records -= old->rec_count;
-            else
-                rtc_state.flash_records = 0;
-        }
-        free(old);
-        slot = rtc_state.flash_head_slot;
-        rtc_state.flash_head_slot = (rtc_state.flash_head_slot + 1u) % storage_total_pages;
-        rtc_state.flash_head_seq++;
-    }
-
+    uint32_t tail = rtc_state.flash_tail_seq ? rtc_state.flash_tail_seq : 1u;
     page->magic = BMC_PASS_PAGE_MAGIC;
-    page->page_seq = rtc_state.flash_tail_seq;
+    page->page_seq = tail;
     page->used_bytes = (uint16_t)off;
     page->rec_count = count;
     memcpy(page->data, rtc_state.arena, off);
     page->crc32 = compute_page_crc(page);
 
-    esp_err_t err = esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
-    if (err == ESP_OK)
-        err = esp_partition_write(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page));
+    uint16_t retired = 0;
+    bool full = active_pages == storage_total_pages;
+    bool ok = full ? replace_page_locked(slot, rtc_state.flash_head_seq, page, &retired)
+                   : write_page_verified(slot, page);
     free(page);
-    if (err != ESP_OK) return false;
+    if (!ok) return false;
 
-    rtc_state.flash_tail_seq++;
+    if (!active_pages) rtc_state.flash_head_seq = tail;
+    if (full) {
+        rtc_state.flash_head_slot = (slot + 1u) % storage_total_pages;
+        rtc_state.flash_head_seq++;
+        rtc_state.flash_records -= retired;
+    }
+    rtc_state.flash_tail_seq = tail + 1u;
     rtc_state.flash_records += count;
 
     size_t remain = rtc_state.arena_used - off;
@@ -730,12 +884,15 @@ static bool spill_arena_to_flash_locked(void)
     return true;
 }
 
-static void ensure_arena_space_locked(size_t need)
+static bool ensure_arena_space_locked(size_t need)
 {
     while ((size_t)rtc_state.arena_used + need > BMC_PASS_ARENA_CAP && rtc_state.arena_records > 0) {
-        if (!spill_arena_to_flash_locked())
-            drop_oldest_arena_record_locked();
+        if (spill_arena_to_flash_locked()) continue;
+        /* Only the RTC-only build deliberately evicts a single record. */
+        if (storage_part) return false;
+        drop_oldest_arena_record_locked();
     }
+    return true;
 }
 
 bool bmc_pass_ingest_adv(const uint8_t *adv_data, size_t adv_len, int8_t rssi,
@@ -749,7 +906,7 @@ bool bmc_pass_ingest_adv(const uint8_t *adv_data, size_t adv_len, int8_t rssi,
 
     uint64_t peer_id = read_peer_id(frame);
     lock_pass();
-    if (!pass_enabled_locked()) {
+    if (!pass_enabled_locked() || !storage_ready_locked()) {
         unlock_pass();
         return false;
     }
@@ -776,6 +933,18 @@ bool bmc_pass_ingest_adv(const uint8_t *adv_data, size_t adv_len, int8_t rssi,
         size_t old_step = sizeof(bmc_pass_rec_t) + align4(rec.frame_len);
         const uint8_t *old_frame = rtc_state.arena + off + sizeof(bmc_pass_rec_t);
         if (read_peer_id(old_frame) == peer_id) {
+            size_t new_step = sizeof(bmc_pass_rec_t) + align4(frame_len);
+            if (rtc_state.arena_used - old_step + new_step > BMC_PASS_ARENA_CAP) {
+                /* Do not remove the previous version or update its cooldown
+                 * until its replacement fits. A spill can move this peer. */
+                if (!ensure_arena_space_locked(new_step - old_step)) {
+                    unlock_pass();
+                    return false;
+                }
+                rtc_seal();
+                off = 0;
+                continue;
+            }
             bool past_cooldown = rtc_state.mono_s >= rec.last_mono_s + BMC_PASS_COOLDOWN_S;
             if (past_cooldown) {
                 if (rec.meet_count < UINT16_MAX) rec.meet_count++;
@@ -787,29 +956,14 @@ bool bmc_pass_ingest_adv(const uint8_t *adv_data, size_t adv_len, int8_t rssi,
             if (unix_ts) rec.last_seen_ts = unix_ts;
             rec.rx_flags = frame[1];
 
-            size_t new_step = sizeof(bmc_pass_rec_t) + align4(frame_len);
-            if (new_step == old_step) {
-                rec.frame_len = (uint16_t)frame_len;
-                memcpy(rtc_state.arena + off, &rec, sizeof(rec));
-                memset(rtc_state.arena + off + sizeof(rec), 0, align4(frame_len));
-                memcpy(rtc_state.arena + off + sizeof(rec), frame, frame_len);
-            } else {
-                size_t tail = rtc_state.arena_used - (off + old_step);
-                if (tail) memmove(rtc_state.arena + off, rtc_state.arena + off + old_step, tail);
-                rtc_state.arena_used -= (uint16_t)old_step;
-                rtc_state.arena_records--;
-
-                ensure_arena_space_locked(new_step);
-                if ((size_t)rtc_state.arena_used + new_step <= BMC_PASS_ARENA_CAP) {
-                    rec.frame_len = (uint16_t)frame_len;
-                    uint8_t *dst = rtc_state.arena + rtc_state.arena_used;
-                    memset(dst, 0, new_step);
-                    memcpy(dst, &rec, sizeof(rec));
-                    memcpy(dst + sizeof(rec), frame, frame_len);
-                    rtc_state.arena_used += (uint16_t)new_step;
-                    rtc_state.arena_records++;
-                }
-            }
+            size_t tail = rtc_state.arena_used - off - old_step;
+            if (new_step != old_step && tail)
+                memmove(rtc_state.arena + off + new_step, rtc_state.arena + off + old_step, tail);
+            rtc_state.arena_used = (uint16_t)(rtc_state.arena_used - old_step + new_step);
+            rec.frame_len = (uint16_t)frame_len;
+            memcpy(rtc_state.arena + off, &rec, sizeof(rec));
+            memset(rtc_state.arena + off + sizeof(rec), 0, align4(frame_len));
+            memcpy(rtc_state.arena + off + sizeof(rec), frame, frame_len);
             rtc_seal();
             unlock_pass();
             return true;
@@ -832,8 +986,7 @@ bool bmc_pass_ingest_adv(const uint8_t *adv_data, size_t adv_len, int8_t rssi,
     }
 
     size_t step = sizeof(bmc_pass_rec_t) + align4(frame_len);
-    ensure_arena_space_locked(step);
-    if ((size_t)rtc_state.arena_used + step > BMC_PASS_ARENA_CAP) {
+    if (!ensure_arena_space_locked(step) || (size_t)rtc_state.arena_used + step > BMC_PASS_ARENA_CAP) {
         unlock_pass();
         return false;
     }
@@ -970,9 +1123,31 @@ bmc_pass_rf_tier_t bmc_pass_compute_rf_tier(bool app_ready, bool ble_connected,
     return BMC_PASS_RF_L1;
 }
 
+void bmc_pass_set_rf_status(bmc_pass_rf_tier_t target, bool adv_active, bool scan_active,
+                            int adv_err, int scan_err)
+{
+    bool expected = target == BMC_PASS_RF_L1 || target == BMC_PASS_RF_L2;
+    bool applied = !adv_err && !scan_err && adv_active == expected && scan_active == expected;
+    /* Keep status replies consistent without holding the pass lock across GAP calls. */
+    lock_pass();
+    rf_target = target;
+    rf_adv_active = adv_active;
+    rf_adv_err = adv_err;
+    rf_scan_err = scan_err;
+    atomic_store(&rf_scan_active, scan_active);
+    atomic_store(&current_rf_tier, applied ? target : BMC_PASS_RF_PARTIAL);
+    unlock_pass();
+}
+
+bool bmc_pass_scan_active(void)
+{
+    return atomic_load(&rf_scan_active);
+}
+
 void bmc_pass_set_rf_tier(bmc_pass_rf_tier_t tier)
 {
-    atomic_store(&current_rf_tier, (int)tier);
+    bool active = tier == BMC_PASS_RF_L1 || tier == BMC_PASS_RF_L2;
+    bmc_pass_set_rf_status(tier, active, active, 0, 0);
 }
 
 bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void)
@@ -991,6 +1166,7 @@ static const char *rf_tier_name(bmc_pass_rf_tier_t t)
     case BMC_PASS_RF_L1: return "L1";
     case BMC_PASS_RF_L2: return "L2";
     case BMC_PASS_RF_L3: return "L3";
+    case BMC_PASS_RF_PARTIAL: return "partial";
     default:             return "off";
     }
 }
@@ -1081,7 +1257,7 @@ static void write_status_locked(char *response, size_t capacity)
         format_peer_id(read_peer_id(rtc_state.own_frame), pid);
     uint32_t flash_pages = rtc_state.flash_tail_seq > rtc_state.flash_head_seq ?
                            (rtc_state.flash_tail_seq - rtc_state.flash_head_seq) : 0;
-    snprintf(response, capacity,
+    int n = snprintf(response, capacity,
              "{\"mode\":\"%s\",\"configured\":%s,\"enabled\":%s,\"confirmed\":%s,"
              "\"peer_id\":\"%s\",\"rf\":\"%s\","
              "\"unread\":%lu,\"rtc_records\":%lu,\"flash_records\":%lu,"
@@ -1097,6 +1273,15 @@ static void write_status_locked(char *response, size_t capacity)
              (unsigned long)flash_pages,
              (unsigned long)(rtc_state.pocket_elapsed_ms / 1000u),
              (unsigned)rtc_state.blocked_count);
+    if (n <= 0 || (size_t)n >= capacity) return;
+    /* Some diagnostic callers provide only enough space for the original status. */
+    size_t left = capacity - (size_t)n + 1;
+    int added = snprintf(response + n - 1, left,
+                         ",\"rf_target\":\"%s\",\"rf_adv\":%s,\"rf_scan\":%s,"
+                         "\"rf_adv_err\":%d,\"rf_scan_err\":%d}",
+                         rf_tier_name(rf_target), rf_adv_active ? "true" : "false",
+                         bmc_pass_scan_active() ? "true" : "false", rf_adv_err, rf_scan_err);
+    if (added < 0 || (size_t)added >= left) memcpy(response + n - 1, "}", 2);
 }
 
 static esp_err_t set_pass_option_locked(const char *key, uint8_t *setting, uint8_t value,
@@ -1135,22 +1320,21 @@ static void purge_peer_from_arena_locked(uint64_t peer_id)
     }
 }
 
-static void ack_records_locked(uint32_t ack_seq)
+static esp_err_t ack_records_locked(uint32_t ack_seq)
 {
-    if (!ack_seq) return;
+    if (!ack_seq) return ESP_OK;
 
     /* 1. Retire acknowledged flash pages / records. */
     if (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
         open_storage_partition();
         bmc_pass_flash_page_t *page = storage_part ? malloc(sizeof(*page)) : NULL;
-        while (page && rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
+        if (!page) return ESP_FAIL;
+        while (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
             uint32_t slot = rtc_state.flash_head_slot;
-            if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK ||
-                !page_valid(page)) {
-                (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
-                rtc_state.flash_head_slot = (slot + 1u) % storage_total_pages;
-                rtc_state.flash_head_seq++;
-                continue;
+            esp_err_t err = esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page));
+            if (err != ESP_OK || !page_valid(page) || page->page_seq != rtc_state.flash_head_seq) {
+                free(page);
+                return err != ESP_OK ? err : ESP_ERR_INVALID_CRC;
             }
             size_t off = 0;
             uint16_t acked_cnt = 0;
@@ -1163,11 +1347,15 @@ static void ack_records_locked(uint32_t ack_seq)
             }
             if (!acked_cnt) break;
             if (off >= page->used_bytes) {
+                err = esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
+                if (err != ESP_OK) {
+                    free(page);
+                    return err;
+                }
                 if (rtc_state.flash_records >= page->rec_count)
                     rtc_state.flash_records -= page->rec_count;
                 else
                     rtc_state.flash_records = 0;
-                (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
                 rtc_state.flash_head_slot = (slot + 1u) % storage_total_pages;
                 rtc_state.flash_head_seq++;
             } else {
@@ -1177,12 +1365,12 @@ static void ack_records_locked(uint32_t ack_seq)
                 page->used_bytes = (uint16_t)remain;
                 page->rec_count -= acked_cnt;
                 page->crc32 = compute_page_crc(page);
-                if (esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE) == ESP_OK)
-                    (void)esp_partition_write(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page));
-                if (rtc_state.flash_records >= acked_cnt)
-                    rtc_state.flash_records -= acked_cnt;
-                else
-                    rtc_state.flash_records = 0;
+                uint16_t old_count;
+                if (!replace_page_locked(slot, rtc_state.flash_head_seq, page, &old_count)) {
+                    free(page);
+                    return ESP_FAIL;
+                }
+                rtc_state.flash_records -= acked_cnt;
                 break;
             }
         }
@@ -1210,6 +1398,7 @@ static void ack_records_locked(uint32_t ack_seq)
         rtc_state.arena_used = (uint16_t)remain;
         rtc_state.arena_records = rtc_state.arena_records > removed ? (rtc_state.arena_records - removed) : 0;
     }
+    return ESP_OK;
 }
 
 static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
@@ -1237,9 +1426,21 @@ static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
 static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capacity)
 {
     if (capacity < 64) return ESP_ERR_INVALID_SIZE;
-    ack_records_locked(ack_seq);
+    if (rtc_state.pending_clear) return ESP_ERR_INVALID_STATE;
+    if (ack_seq > delivered_seq) {
+        snprintf(response, capacity, "streetpass ack exceeds delivered range");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!storage_ready_locked()) return ESP_FAIL;
+    esp_err_t err = ack_records_locked(ack_seq);
     rtc_seal();
+    if (err != ESP_OK) {
+        snprintf(response, capacity, "streetpass ack failed");
+        return err;
+    }
 
+    delivered_seq = ack_seq;
+    uint32_t last = ack_seq;
     uint32_t total_unread = rtc_state.arena_records + rtc_state.flash_records;
     int hdr = snprintf(response, capacity, "{\"unread\":%lu,\"items\":[", (unsigned long)total_unread);
     if (hdr <= 0 || (size_t)hdr + 3u > capacity) return ESP_ERR_INVALID_SIZE;
@@ -1252,11 +1453,18 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
         open_storage_partition();
         bmc_pass_flash_page_t *page = storage_part ? malloc(sizeof(*page)) : NULL;
         uint32_t pages = rtc_state.flash_tail_seq - rtc_state.flash_head_seq;
-        for (uint32_t i = 0; page && !full && i < pages; ++i) {
+        if (!page) {
+            snprintf(response, capacity, "streetpass page unavailable");
+            return ESP_FAIL;
+        }
+        for (uint32_t i = 0; !full && i < pages; ++i) {
             uint32_t slot = (rtc_state.flash_head_slot + i) % storage_total_pages;
             if (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK ||
-                !page_valid(page))
-                continue;
+                !page_valid(page) || page->page_seq != rtc_state.flash_head_seq + i) {
+                free(page);
+                snprintf(response, capacity, "streetpass page read failed");
+                return ESP_FAIL;
+            }
             size_t off = 0;
             while (off < page->used_bytes) {
                 bmc_pass_rec_t rec;
@@ -1268,6 +1476,7 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
                         break;
                     }
                     first = false;
+                    last = rec.seq;
                 }
                 off += sizeof(bmc_pass_rec_t) + align4(rec.frame_len);
             }
@@ -1285,19 +1494,38 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
             if (!append_json_item(response, capacity, &pos, first, &rec, frame))
                 break;
             first = false;
+            last = rec.seq;
         }
         off += sizeof(bmc_pass_rec_t) + align4(rec.frame_len);
     }
 
     memcpy(response + pos, "]}", 3);
+    delivered_seq = last;
     return ESP_OK;
 }
 
 esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
 {
+    return bmc_pass_command_from(0, request, response, capacity);
+}
+
+esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *response, size_t capacity)
+{
     if (!request || !response || capacity < 32) return ESP_ERR_INVALID_ARG;
     if (!pass_initialized) bmc_pass_init(false);
 
+    /* While an incomplete reset owns the settings, allow only queries and
+     * explicit retries. A later write must not be silently undone on boot. */
+    if (strcmp(request, "ble-pass-status") && strcmp(request, "ble-pass-clear") &&
+        strcmp(request, "ble-pass-reset")) {
+        lock_pass();
+        bool pending = rtc_state.pending_clear == CLEAR_ALL;
+        unlock_pass();
+        if (pending) {
+            snprintf(response, capacity, "streetpass reset pending, retry");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
     if (!strcmp(request, "ble-pass-status")) {
         lock_pass();
         write_status_locked(response, capacity);
@@ -1379,13 +1607,30 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
             return ESP_ERR_INVALID_ARG;
         }
         lock_pass();
-        if (offset == 0) {
-            memset(stage_buf, 0, sizeof(stage_buf));
+        /* Only a new first fragment may take ownership. A retransmission
+         * on the same transport must agree with every byte already staged.
+         * Legacy writers have no transaction ID: cancel ambiguous overlaps. */
+        if (!offset) {
+            if (!stage_high_water || stage_owner != owner) stage_expected = 0;
+            stage_owner = owner;
             stage_high_water = 0;
         }
+        if (stage_owner != owner || offset != stage_high_water) {
+            unlock_pass();
+            snprintf(response, capacity, "card upload out of sequence");
+            return ESP_ERR_INVALID_STATE;
+        }
+        size_t overlap = stage_expected - offset;
+        if (overlap > chunk_len) overlap = chunk_len;
+        if (memcmp(stage_buf + offset, chunk, overlap)) {
+            stage_high_water = stage_expected = 0;
+            unlock_pass();
+            snprintf(response, capacity, "conflicting card upload, restart");
+            return ESP_ERR_INVALID_STATE;
+        }
         memcpy(stage_buf + offset, chunk, chunk_len);
-        if (offset + chunk_len > stage_high_water)
-            stage_high_water = (uint16_t)(offset + chunk_len);
+        stage_high_water = (uint16_t)(offset + chunk_len);
+        if (stage_high_water > stage_expected) stage_expected = stage_high_water;
         snprintf(response, capacity, "{\"staged\":%u}", (unsigned)stage_high_water);
         unlock_pass();
         return ESP_OK;
@@ -1402,7 +1647,14 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
         if (*end) return ESP_ERR_INVALID_ARG;
 
         lock_pass();
-        if (stage_high_water < total || !validate_logical_frame(stage_buf, total)) {
+        if (stage_owner != owner || !stage_high_water) {
+            unlock_pass();
+            snprintf(response, capacity, "no matching card upload");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (stage_high_water != total || stage_expected != total ||
+            !validate_logical_frame(stage_buf, total)) {
+            stage_high_water = stage_expected = 0;
             unlock_pass();
             snprintf(response, capacity, "staged card failed validation");
             return ESP_ERR_INVALID_CRC;
@@ -1419,6 +1671,7 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
             tx_dirty = true;
             rtc_seal();
         }
+        stage_high_water = stage_expected = 0;
         write_status_locked(response, capacity);
         unlock_pass();
         return ESP_OK;
@@ -1427,40 +1680,21 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
     if (!strcmp(request, "ble-pass-clear") || !strcmp(request, "ble-pass-reset")) {
         bool full_reset = !strcmp(request, "ble-pass-reset");
         lock_pass();
-        if (rtc_state.flash_tail_seq > rtc_state.flash_head_seq) {
-            open_storage_partition();
-            if (storage_part) {
-                uint32_t pages = rtc_state.flash_tail_seq - rtc_state.flash_head_seq;
-                for (uint32_t i = 0; i < pages && i < storage_total_pages; ++i) {
-                    uint32_t slot = (rtc_state.flash_head_slot + i) % storage_total_pages;
-                    (void)esp_partition_erase_range(storage_part, slot * BMC_PASS_PAGE_SIZE, BMC_PASS_PAGE_SIZE);
-                }
+        esp_err_t err = ESP_OK;
+        uint8_t intent = full_reset ? CLEAR_ALL : CLEAR_RECORDS;
+        if (rtc_state.pending_clear < intent) {
+            err = save_nvs_u8("pending_clear", intent);
+            if (err == ESP_OK) {
+                rtc_state.pending_clear = intent;
+                rtc_seal();
             }
         }
-        rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
-        rtc_state.flash_head_slot = 0;
-        rtc_state.flash_records = 0;
-        rtc_state.arena_used = 0;
-        rtc_state.arena_records = 0;
-        memset(rtc_state.cooldown, 0, sizeof(rtc_state.cooldown));
-        rtc_state.cd_cursor = 0;
-        if (full_reset) {
-            rtc_state.mode = BMC_PASS_AUTO;
-            rtc_state.activation = PASS_UNCONFIRMED;
-            stage_high_water = 0;
-            rtc_state.own_len = 0;
-            memset(rtc_state.own_frame, 0, sizeof(rtc_state.own_frame));
-            memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
-            rtc_state.blocked_count = 0;
-            rtc_state.blocked_cursor = 0;
-            rtc_state.pocket_elapsed_ms = 0;
-            tx_dirty = true;
-            (void)save_nvs_u8("activation", PASS_UNCONFIRMED);
-            (void)save_nvs_u8("mode", BMC_PASS_AUTO);
-            (void)save_nvs_blob("card", NULL, 0);
-            (void)save_nvs_blob("blocked", NULL, 0);
+        if (err == ESP_OK) err = finish_clear_locked();
+        if (err != ESP_OK) {
+            snprintf(response, capacity, "streetpass clear failed, retry");
+            unlock_pass();
+            return err;
         }
-        rtc_seal();
         write_status_locked(response, capacity);
         unlock_pass();
         return ESP_OK;
@@ -1481,57 +1715,51 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
         return err;
     }
 
-    if (!strncmp(request, "ble-pass-block ", 15)) {
+    bool block = !strncmp(request, "ble-pass-block ", 15);
+    if (block || !strncmp(request, "ble-pass-unblock ", 17)) {
+        const char *arg = request + (block ? 15 : 17);
+        bool all = !block && !strcmp(arg, "all");
         uint64_t id = 0;
-        if (!parse_peer_id_hex(request + 15, &id)) {
+        if (!all && !parse_peer_id_hex(arg, &id)) {
             snprintf(response, capacity, "expected 16-hex non-zero peer_id");
             return ESP_ERR_INVALID_ARG;
         }
         lock_pass();
-        if (!is_blocked_locked(id)) {
-            if (rtc_state.blocked_count < BMC_PASS_MAX_BLOCKS) {
-                rtc_state.blocked[rtc_state.blocked_count++] = id;
-                rtc_state.blocked_cursor = rtc_state.blocked_count % BMC_PASS_MAX_BLOCKS;
+        uint64_t next[BMC_PASS_MAX_BLOCKS];
+        memcpy(next, rtc_state.blocked, sizeof(next));
+        uint8_t count = rtc_state.blocked_count, cursor = rtc_state.blocked_cursor;
+        if (all) {
+            memset(next, 0, sizeof(next));
+            count = cursor = 0;
+        } else if (block && !is_blocked_locked(id)) {
+            if (count < BMC_PASS_MAX_BLOCKS) {
+                next[count++] = id;
+                cursor = count % BMC_PASS_MAX_BLOCKS;
             } else {
-                rtc_state.blocked[rtc_state.blocked_cursor] = id;
-                rtc_state.blocked_cursor = (rtc_state.blocked_cursor + 1u) % BMC_PASS_MAX_BLOCKS;
+                next[cursor] = id;
+                cursor = (cursor + 1u) % BMC_PASS_MAX_BLOCKS;
             }
-            (void)save_nvs_blob("blocked", rtc_state.blocked,
-                                rtc_state.blocked_count * sizeof(uint64_t));
+        } else if (!block) {
+            for (uint8_t i = 0; i < count; ++i) {
+                if (next[i] != id) continue;
+                memmove(next + i, next + i + 1, (count - i - 1u) * sizeof(*next));
+                next[--count] = 0;
+                cursor = count % BMC_PASS_MAX_BLOCKS;
+                break;
+            }
         }
-        purge_peer_from_arena_locked(id);
-        rtc_seal();
-        write_status_locked(response, capacity);
-        unlock_pass();
-        return ESP_OK;
-    }
-
-    if (!strncmp(request, "ble-pass-unblock ", 17)) {
-        const char *arg = request + 17;
-        lock_pass();
-        if (!strcmp(arg, "all")) {
-            memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));
-            rtc_state.blocked_count = 0;
-            rtc_state.blocked_cursor = 0;
-            (void)save_nvs_blob("blocked", NULL, 0);
-        } else {
-            uint64_t id = 0;
-            if (!parse_peer_id_hex(arg, &id)) {
+        if (count != rtc_state.blocked_count || memcmp(next, rtc_state.blocked, sizeof(next))) {
+            esp_err_t err = save_nvs_blob("blocked", next, count * sizeof(*next));
+            if (err != ESP_OK) {
+                snprintf(response, capacity, "nvs blocked save failed: %d", (int)err);
                 unlock_pass();
-                return ESP_ERR_INVALID_ARG;
+                return err;
             }
-            for (uint8_t i = 0; i < rtc_state.blocked_count; ++i) {
-                if (rtc_state.blocked[i] == id) {
-                    for (uint8_t j = i + 1u; j < rtc_state.blocked_count; ++j)
-                        rtc_state.blocked[j - 1u] = rtc_state.blocked[j];
-                    rtc_state.blocked[--rtc_state.blocked_count] = 0;
-                    rtc_state.blocked_cursor = rtc_state.blocked_count % BMC_PASS_MAX_BLOCKS;
-                    (void)save_nvs_blob("blocked", rtc_state.blocked,
-                                        rtc_state.blocked_count * sizeof(uint64_t));
-                    break;
-                }
-            }
+            memcpy(rtc_state.blocked, next, sizeof(next));
+            rtc_state.blocked_count = count;
+            rtc_state.blocked_cursor = cursor;
         }
+        if (block) purge_peer_from_arena_locked(id);
         rtc_seal();
         write_status_locked(response, capacity);
         unlock_pass();

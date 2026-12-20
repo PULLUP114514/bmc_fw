@@ -67,6 +67,22 @@ class BleReadFilesTest(unittest.TestCase):
             self.assertFalse(allowed(6, b"/dispimg/card.jpg", offset=1))
             self.assertFalse(allowed(6, b"/dispimg/card.jpg", count=1, extra=b"x"))
             self.assertFalse(allowed(6, b"/root/.epass/epass_cfg.bin"))
+            destination = "/assets/相片.jpg".encode()
+            self.assertTrue(allowed(20, staging, len(destination), extra=destination))
+            for dest in (b"", b"/assets/..", b"/assets/.", b"/other/a", b"/assets/a/b",
+                         b"/assets/\x00", b"/assets/.epass-upload-9", staging):
+                self.assertFalse(allowed(20, staging, len(dest), extra=dest))
+            self.assertFalse(allowed(20, staging, 2, extra=destination))
+            for op in (21, 22):
+                self.assertTrue(allowed(op, staging))
+                self.assertFalse(allowed(op, staging, 9, extra=b"/assets/a"))
+            for op in (20, 21, 22):
+                data = destination if op == 20 else b""
+                for path in (b"/assets/a", b"/assets/../.epass-upload-1", b"/.epass-upload-z"):
+                    self.assertFalse(allowed(op, path, len(data), extra=data))
+                self.assertFalse(allowed(op, staging, len(data), 1, data))
+                self.assertFalse(allowed(op, staging, len(data), 2**32, data))
+                self.assertFalse(allowed(op, staging, len(data), extra=data, device_id=8))
             self.assertTrue(allowed(7, staging, 9, extra=b"/assets/a"))
             self.assertFalse(allowed(7, staging, 9, extra=b"/others/a"))
             self.assertFalse(allowed(7, staging, 11, extra=b"/assets/a/b"))

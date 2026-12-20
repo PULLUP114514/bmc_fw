@@ -12,6 +12,16 @@
 
 应用 HTTPS 使用独立的 [net-tcp 通道](../main/bmc_tcp.c)。D1s 端 epnetwork 2 在本地 STA 租约内发送 `net-tcp open <token> <port> <host>`，得到 `tcp <id>`。后续命令使用 `net-tcp <id> status`、`send <hex>`、`pull <count>` 和 `close`。ID 是八位十六进制数。建连中或暂不可读写返回 `wait`，发送成功返回 `sent <字节数>`，读到数据返回 `data <hex>`，读到对端关闭返回 `eof`。单次写入最多 84 字节，读取最多 1920 字节。pull 的 SPI 成功回复由 @、两字节小端长度和原始数据组成，内核负责转换成 data 文本。TCP 活动后 250 毫秒内控制任务的 UART 等待缩短到一个 tick。一个本地 STA 会话同时持有一个连接，租约失效或空闲 30 秒后回收。投屏期间拒绝 TCP 请求。DNS、TCP 建连和关闭由 C3 工作任务处理，TLS、证书验证和 HTTP 解析全部由 D1s 应用负责。
 
+## 文件管理的条件提交
+
+新版管理器在 BLE 上以 EFS1 操作 20 排他创建暂存并绑定原目标，路径字段是临时逻辑路径，
+附加数据是同目录目标路径，两个路径合计最多 1916 字节。成功回执在目标存在时携带原文件的
+20 字节 stat，目标不存在时为空。操作 21 提交、22 取消，只带临时路径，不能再指定目标。
+三个操作都使用零偏移。创建后可以切换 Wi-Fi 传输并从同一设备提交。
+
+需要同时更新 BMC 的 BLE 白名单和 Linux 文件服务。旧设备拒绝条件提交时，管理器会停止上传。
+旧版 7 和 6 不能用来提交或取消已绑定的上传任务。遇到目标变化，请刷新后重新确认。
+
 ## 构建与启用
 
 在 `buildroot-next` 目录，不先 source host environment：
@@ -210,6 +220,12 @@ write 批次先顺序接收并执行所有写入，汇总最多 544 字节的 AC
 read 出错或请求断流时关闭连接，不把尚未读取的数据误当作下一次 HTTP 请求。
 每个 write 的 fdatasync 语义不变。
 客户端 put/get 每批最多传 16 块；长路径会按请求长度限制自动缩小读取批次。
+
+ESP32-C3 的 lwIP 默认 TCP 发送缓冲为 4320 字节（3 × 1440 字节 MSS）。
+限制每个连接排队等待确认的数据量，为 BLE 与 Wi-Fi 并行工作时的收发缓冲留出内存。
+单个批次可以跨多次 TCP 发送。若调整此值，需在保持 BLE 连接时连续下载大文件，
+同时核对文件哈希和传输前后的 `file_io` 计数。客户端的重试可能掩盖发送超时。
+
 USB 的 `epnbmc wifi-status` 返回 `file_io`。数组依次为累计失败次数、最近阶段、
 返回码、socket errno 和剩余字节数。阶段 `reserve`、`mem`、`recv`、`send`、
 `spi`、`session`、`op` 分别对应工作区预留、请求列表分配、网络接收、
@@ -331,6 +347,8 @@ Next BMC 的同一 GATT 服务额外提供 `0008`（写请求分片）及 `0009`
 操作 19 的路径固定为 `/`，offset 为 0。空请求读取设置，写请求的两个字节为字段编号和值，count 等于载荷字节数。`epnfiles` 通过本地 IPC 23 与运行中的主界面通信。响应按字段编号依次返回 8 个字节，具体范围见 [IPC 设置接口](../../drm_app_neo/docs/ipc_reference.md#settings-子模块)。此操作不传递任意命令。
 
 擦身通信的管理命令使用加密控制特征。`ble-pass-status` 返回总开关 `enabled`、用户是否已确认提醒 `confirmed` 和是否已有名片 `configured`。首次打开总开关时，客户端显示提醒，用户接受后发送 `ble-pass-enable on confirm`。之后用 `ble-pass-enable off` 或 `ble-pass-enable on`。BMC 在 NVS 中保留开关和确认状态，`ble-pass-reset` 恢复为未确认且关闭，`ble-pass-clear` 仅清空名册。只有总开关开启且有名片时才允许收发。
+
+`ble-pass-status` 的射频字段来自最近一次轮询。目标档位 `rf_target` 为 `L1`、`L2`、`L3` 或 `off`。前两档同时开启广播和扫描，后两档均要求停止。布尔值 `rf_adv` 和 `rf_scan` 是操作后从 NimBLE 读回的广播和扫描活动状态。`rf_adv_err`、`rf_scan_err` 分别保存本轮错误码，成功为 0。操作返回成功但活动状态不符时报告 `BLE_HS_EAGAIN`。两侧均生效时，`rf` 等于目标档位。任何一侧失败时，`rf` 为 `partial`，客户端可用两个活动标志区分仍在广播或扫描的情形。固件按 200 毫秒的最小间隔重试未生效的一侧，恢复后清除对应错误。
 
 `ble-pass-mode auto|awake` 只改广播策略。`ble-pass-read <字节偏移>` 返回总长度、空格和至多 108 字节的 Base64 编码分片。写入按偏移发送 `ble-pass-put <偏移> b64:<分片>`，用 `ble-pass-commit <总长度>` 提交并回读核对。提交不改变总开关和策略。名册由 Linux 主界面从 BMC 同步，手机读取已有的 `/root/.epass/streetpass/inbox.jsonl`。
 

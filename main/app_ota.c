@@ -36,6 +36,16 @@ static SemaphoreHandle_t local_operation;
 static app_ota_status_t status = {.magic = APP_OTA_MAGIC};
 static uint32_t assembled, total, target;
 static bool pending, requested, completed_image;
+/* One U8 remains readable as a Boolean by previous firmware. A legacy nonzero
+ * marker has no target information, so only a full NAND repair can clear it. */
+enum { PENDING_TAG = 0x80, NAND_ALL = 7 };
+static uint8_t repair_mask;
+static uint8_t bmc_digest[32], combined_mask, remaining_mask;
+
+static uint8_t nand_bit(uint32_t dest)
+{
+    return dest >= 1 && dest <= 3 ? 1u << (dest - 1) : 0;
+}
 static bool transaction_finished;
 static bool finishing;
 static volatile bool local_mode;
@@ -83,7 +93,7 @@ static void release_unused_assembly(void)
     free(unused);
 }
 
-static esp_err_t persist(bool value)
+static esp_err_t write_pending(uint8_t value)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open("app_ota", NVS_READWRITE, &h);
@@ -91,7 +101,16 @@ static esp_err_t persist(bool value)
     err = nvs_set_u8(h, "pending", value);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
-    if (err == ESP_OK) pending = value;
+    return err;
+}
+
+static esp_err_t persist_guard(void)
+{
+    portENTER_CRITICAL(&lock);
+    uint8_t value = PENDING_TAG | repair_mask;
+    portEXIT_CRITICAL(&lock);
+    esp_err_t err = write_pending(value);
+    if (err == ESP_OK) pending = true;
     return err;
 }
 
@@ -262,7 +281,12 @@ static void receive(const app_ota_frame_t *f, uint32_t generation)
             status.consumed = consumed;
             status.durable = f->arg;
             status.state = q->op == 12 ? 4 : 3;
-            if (q->op == 12 && (target >= 1 && target <= 3)) completed_image = true;
+            if (q->op == 12 && nand_bit(target)) {
+                /* Keep the conservative on-flash mask until the next BEGIN or finish. */
+                repair_mask &= ~nand_bit(target);
+                remaining_mask &= ~nand_bit(target);
+                completed_image = true;
+            }
             queued = false;
             published = requested ? &idle_request : &idle;
         }
@@ -349,6 +373,7 @@ esp_err_t app_ota_init(void)
         nvs_close(h);
         if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return err;
         pending = value != 0;
+        repair_mask = !pending ? 0 : (value & ~NAND_ALL) == PENDING_TAG ? value & NAND_ALL : NAND_ALL;
     } else if (err != ESP_ERR_NVS_NOT_FOUND) return err;
     app_ota_seal(&idle);
     idle_request.arg = 1;
@@ -377,8 +402,22 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
                                   uint32_t image_total, uint32_t image_target, bool http)
 {
     bool valid = app_ota_upload_valid(assembly, snapshot, image_total, image_target);
+    uint32_t dest = 0;
+    if (valid && assembly->op == 10) memcpy(&dest, assembly->payload + 4, sizeof(dest));
+    uint8_t bit = nand_bit(dest);
+    /* Serialize the NVS update with mode changes. Never publish a NAND BEGIN
+     * until recovery for this specific partition survives a power loss. */
+    if (bit) xSemaphoreTake(local_operation, portMAX_DELAY);
     portENTER_CRITICAL(&lock);
     esp_err_t err = ESP_OK;
+    if (dest && combined_mask && !(bit & remaining_mask)) {
+        err = ESP_ERR_INVALID_ARG;
+    } else if (bit && generation == epoch && requested && !finishing && !queued) {
+        repair_mask |= bit;
+        portEXIT_CRITICAL(&lock);
+        err = persist_guard();
+        portENTER_CRITICAL(&lock);
+    }
     if (!requested || finishing || queued || generation != epoch || status.stage != snapshot->stage)
         err = ESP_ERR_INVALID_STATE;
     else if (local_mode && last_local && assembly->session == last_local->session && assembly->seq == last_local->seq) {
@@ -395,6 +434,7 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
         if (dst->op == 10) {
             memset(&fast, 0, sizeof(fast));
             memcpy(&total, dst->payload, 4); memcpy(&target, dst->payload + 4, 4);
+            if (target == APP_OTA_TARGET_BMC) memcpy(bmc_digest, dst->payload + 8, sizeof(bmc_digest));
             status.session = dst->session;
             status.acknowledged_seq = status.consumed = status.durable = status.error = 0;
         }
@@ -415,6 +455,7 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
     assembled = 0;
     ingress_busy = false;
     portEXIT_CRITICAL(&lock);
+    if (bit) xSemaphoreGive(local_operation);
     release_unused_assembly();
     return err;
 }
@@ -602,53 +643,110 @@ esp_err_t app_ota_submit_frame(const uint8_t *data, size_t len)
     return publish_assembly(&snapshot, generation, image_total, image_target, true);
 }
 
+/* The staged descriptor belongs to the last successfully verified BMC END.
+ * Require that exact session, digest and an explicit set of NAND targets. */
+static uint8_t combined_targets(const char *args)
+{
+    static const char hex[] = "0123456789abcdef";
+    if (strlen(args) != 75 || args[8] != ' ' || args[9] < '1' || args[9] > '7' || args[10] != ' ')
+        return 0;
+    portENTER_CRITICAL(&lock);
+    bool valid = local_mode && requested && !queued && !assembled && !ingress_busy &&
+                 status.state == 4 && status.stage == APP_OTA_STAGE_BMC;
+    uint32_t session = status.session;
+    uint8_t digest[32];
+    memcpy(digest, bmc_digest, sizeof(digest));
+    portEXIT_CRITICAL(&lock);
+    if (!valid || !bmc_ota_staged()) return 0;
+    char expected[9];
+    snprintf(expected, sizeof(expected), "%08lx", (unsigned long)session);
+    if (memcmp(args, expected, 8)) return 0;
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        if (args[11 + i * 2] != hex[digest[i] >> 4] || args[12 + i * 2] != hex[digest[i] & 15])
+            return 0;
+    }
+    return args[9] - '0';
+}
+
 static esp_err_t command_locked(const char *cmd, char *response, size_t capacity)
 {
     esp_err_t err = ESP_OK;
     if (!strcmp(cmd, "ota-status")) {
         app_ota_status_t s; app_ota_get_status(&s);
-        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u",
+        portENTER_CRITICAL(&lock);
+        uint8_t repair = repair_mask;
+        portEXIT_CRITICAL(&lock);
+        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u finished=%u",
                  pending, requested, (unsigned long)s.stage, (unsigned long)s.state, (unsigned long)s.session,
                  (unsigned long)s.acknowledged_seq, (unsigned long)s.consumed, (unsigned long)s.durable, (unsigned long)s.error,
-                 bmc_ota_staged(), bmc_ota_committed());
+                 bmc_ota_staged(), bmc_ota_committed(), repair, transaction_finished);
         return ESP_OK;
     }
     if (!strcmp(cmd, "ota-finish")) {
         portENTER_CRITICAL(&lock);
         bool finished = transaction_finished;
-        if (!finished && (!completed_image || queued || assembled || ingress_busy || status.state != 4 || !requested)) err = ESP_ERR_INVALID_STATE;
+        bool expects_bmc = local_mode || combined_mask;
+        if (!finished && (repair_mask || remaining_mask || !completed_image || queued ||
+                          assembled || ingress_busy || status.state != 4 || !requested)) err = ESP_ERR_INVALID_STATE;
         if (err == ESP_OK) finishing = true;
         portEXIT_CRITICAL(&lock);
-        if (err == ESP_OK && !finished && bmc_ota_staged()) err = bmc_ota_commit();
-        if (err == ESP_OK && !finished) err = persist(false);
+        if (!finished && expects_bmc != bmc_ota_staged()) err = ESP_ERR_INVALID_STATE;
+        /* END has verified every NAND image. Clear the durable guard before switching
+         * slots, but continue blocking normal boot in RAM until the switch succeeds. */
+        if (err == ESP_OK && !finished) err = write_pending(false);
+        bool retry_finish = false;
+        if (err == ESP_OK && !finished && expects_bmc) {
+            err = bmc_ota_commit();
+            if (err != ESP_OK) {
+                /* If restoring the guard fails, do not allow more writes until a
+                 * fresh preparation or a retry of this exact finish. */
+                retry_finish = persist_guard() != ESP_OK;
+            }
+        }
         if (err == ESP_OK) {
             portENTER_CRITICAL(&lock);
-            requested = false;
+            pending = requested = false;
             published = &idle;
             transaction_finished = true;
             portEXIT_CRITICAL(&lock);
-        } else if (!bmc_ota_committed()) {
+        } else if (!retry_finish && !bmc_ota_committed()) {
             portENTER_CRITICAL(&lock);
             finishing = false;
             portEXIT_CRITICAL(&lock);
         }
     } else if (!strcmp(cmd, "ota-reboot")) {
         err = transaction_finished && !pending ? bmc_ota_reboot() : ESP_ERR_INVALID_STATE;
-    } else if (!strcmp(cmd, "ota-bmc") || !strcmp(cmd, "ota") || !strcmp(cmd, "ota-rescue") || !strcmp(cmd, "ota-abort")) {
+    } else if (!strcmp(cmd, "ota-bmc") || !strcmp(cmd, "ota") || !strcmp(cmd, "ota-rescue") ||
+               !strcmp(cmd, "ota-abort") || !strncmp(cmd, "ota-combine ", 12)) {
         if (bmc_ota_committed()) return ESP_ERR_INVALID_STATE;
         bool local = !strcmp(cmd, "ota-bmc"), aborting = !strcmp(cmd, "ota-abort");
+        uint8_t targets = 0;
+        if (!strncmp(cmd, "ota-combine ", 12)) {
+            targets = combined_targets(cmd + 12);
+            if (!targets) {
+                snprintf(response, capacity, "BMC session, digest or target list mismatch");
+                return ESP_ERR_INVALID_STATE;
+            }
+        } else if (!local && !aborting && bmc_ota_staged()) {
+            snprintf(response, capacity, "BMC staged: use ota-combine or ota-abort first");
+            return ESP_ERR_INVALID_STATE;
+        }
         portENTER_CRITICAL(&lock);
+        bool committed = transaction_finished;
         bool unfinished_local = local_mode && requested && status.state != 4;
         portEXIT_CRITICAL(&lock);
+        if (aborting && committed) return ESP_ERR_INVALID_STATE;
         if (unfinished_local && !local && !aborting) return ESP_ERR_INVALID_STATE;
         if (!aborting) err = reserve_assembly();
+        /* Never stop the running D1s or discard a staged image until recovery is durable. */
+        if (err == ESP_OK) err = persist_guard();
         if (err == ESP_OK && (local || aborting)) err = bmc_ota_stage_abort();
         if (err == ESP_OK) err = spl_nand_hold();
-        if (err == ESP_OK) err = persist(true);
         if (err == ESP_OK) {
             portENTER_CRITICAL(&lock);
             requested = !aborting;
             local_mode = local;
+            combined_mask = remaining_mask = targets;
             transaction_finished = false;
             finishing = false;
             status = (app_ota_status_t){.magic = APP_OTA_MAGIC, .stage = local ? APP_OTA_STAGE_BMC : 0};
@@ -665,7 +763,11 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
     reserving_assembly = false;
     portEXIT_CRITICAL(&lock);
     release_unused_assembly();
-    snprintf(response, capacity, "%s: %s", cmd, esp_err_to_name(err));
+    if (err == ESP_OK && !strcmp(cmd, "ota-bmc"))
+        snprintf(response, capacity, "ota-bmc: ESP_OK combine=1");
+    else
+        snprintf(response, capacity, "%s: %s", !strncmp(cmd, "ota-combine ", 12) ? "ota-combine" : cmd,
+                 esp_err_to_name(err));
     return err;
 }
 

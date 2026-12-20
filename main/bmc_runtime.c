@@ -147,8 +147,7 @@ unsigned bmc_runtime_sample_load(void)
     if (bmc_link_ap_active()) flags |= BAT_LOAD_AP;
     else if (bmc_link_active()) flags |= BAT_LOAD_STA;
     if (ble_debug_connected()) flags |= BAT_LOAD_BLE;
-    bmc_pass_rf_tier_t tier = bmc_pass_get_rf_tier();
-    if (tier == BMC_PASS_RF_L1 || tier == BMC_PASS_RF_L2) flags |= BAT_LOAD_SCAN;
+    if (bmc_pass_scan_active()) flags |= BAT_LOAD_SCAN;
     bool streaming;
     if (bmc_files_activity(&streaming)) flags |= streaming ? BAT_LOAD_STREAM : BAT_LOAD_FILE;
     return flags;
@@ -317,7 +316,23 @@ static void receive(uint64_t now)
     bool was_armed = lifecycle.armed;
     unsigned result;
     size_t payload_length = 0;
-    if (request[3] <= 3) {
+    if (op == 2) {
+        /* A BootROM IRQ invalidates the epoch before poll can reset it.
+         * Commit READY and its RTC/PM effects together or reject it as stale. */
+        portENTER_CRITICAL(&wire_lock);
+        result = boot_seen ? 1 : bmc_lifecycle_request(&lifecycle, op, request[4], now);
+        if (!result) {
+            charge_deadline_ms = 0;
+            bmc_recovery_mark_app_ready();
+            bmc_pm_boot(false);
+        }
+        portEXIT_CRITICAL(&wire_lock);
+        if (!result) {
+            bmc_pass_note_app_awake();
+            uart_skip_until_ready = false;
+            bmc_debug_uart_boot_finished();
+        }
+    } else if (request[3] <= 3) {
         result = bmc_lifecycle_request(&lifecycle, request[3], request[4], now);
         if (op == 1) {
             /* srgnboot can keep showing charge status without arming READY.
@@ -445,19 +460,6 @@ static void receive(uint64_t now)
         fel_expires = now + 3000;
         portEXIT_CRITICAL(&wire_lock);
     }
-    if (!result && request[3] == 2) {
-        /* A reset IRQ can invalidate this READY before its handler finishes. */
-        portENTER_CRITICAL(&wire_lock);
-        if (!boot_seen) {
-            charge_deadline_ms = 0;
-            bmc_recovery_mark_app_ready();
-            bmc_pm_boot(false);
-        }
-        portEXIT_CRITICAL(&wire_lock);
-        bmc_pass_note_app_awake();
-        uart_skip_until_ready = false;
-        bmc_debug_uart_boot_finished();
-    }
     if (!was_armed && lifecycle.armed && key_stable) lifecycle.released = false;
     int64_t age_ms;
     bat_gauge_snapshot_t snapshot = read_battery(&age_ms);
@@ -513,11 +515,14 @@ esp_err_t bmc_runtime_power_on(void)
 static void cut_power(bool forced)
 {
     /* Stop Wi-Fi before removing its rail; a stop failure leaves rescue powered. */
-    esp_err_t err = bmc_wifi_stop();
+    esp_err_t err = bmc_mainsys_prepare_off();
     if (forced) err = ESP_OK;
     if (err != ESP_OK) {
-        lifecycle.shutdown_at = 0;
-        ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff cancelled", esp_err_to_name(err));
+        /* Linux can already be halted. Retry an accepted shutdown locally
+         * without bypassing the Wi-Fi interlock or requiring a new request. */
+        if (lifecycle.state == BMC_APP_STOPPING)
+            lifecycle.shutdown_at = esp_timer_get_time() / 1000 + BMC_SHUTDOWN_DELAY_MS;
+        ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff deferred", esp_err_to_name(err));
         return;
     }
     BmcSleepRecordPowerOff();
@@ -588,7 +593,8 @@ static enum bmc_button_action poll_key_boot(uint64_t now)
         key_boot_active = false;
         lifecycle.released = true;
         if (!confirmed) return BMC_BUTTON_CUT;
-        bmc_sleep_confirm_key_boot(lifecycle.armed);
+        /* Key-up confirms intent. Only the READY timeout counts a failed boot. */
+        bmc_sleep_mark_awake();
     } else if (key_raw && (int64_t)now - key_boot_pressed_at >= BMC_KEY_RESCUE_MS) {
         key_boot_active = false;
         bmc_sleep_mark_awake();
@@ -618,6 +624,9 @@ void bmc_runtime_poll(void)
             lifecycle.state = BMC_APP_STOPPING;
             lifecycle.charge_display = true;
             lifecycle.shutdown_at = cut_at;
+        } else if (!deadline) {
+            /* A standalone D1s reset after READY has no GPIO boot command. */
+            bmc_debug_watch_boot();
         }
     }
     uint64_t now = esp_timer_get_time() / 1000;
@@ -629,7 +638,7 @@ void bmc_runtime_poll(void)
         cut_power(false);
         return;
     }
-    bmc_files_allow(lifecycle.armed && lifecycle.state != BMC_APP_STOPPING &&
+    bmc_files_allow(bmc_runtime_app_ready() &&
                     !app_ota_pending() && !fel_sequence);
     portENTER_CRITICAL(&wire_lock);
     bool delivered = fel_delivered;
@@ -738,6 +747,7 @@ void bmc_runtime_poll(void)
         if (err == ESP_OK) {
             app_ota_normal_boot();
             err = spl_nand_boot(false);
+            if (err == ESP_OK) bmc_debug_watch_boot();
         }
         ESP_LOGI(TAG, "power button boot: %s", esp_err_to_name(err));
     } else if (action == BMC_BUTTON_CUT ||
@@ -755,7 +765,10 @@ bool bmc_runtime_can_sleep(void)
 
 bool bmc_runtime_app_ready(void)
 {
-    return lifecycle.armed && lifecycle.state == BMC_APP_RUNNING;
+    portENTER_CRITICAL(&wire_lock);
+    bool ready = !boot_seen && lifecycle.armed && lifecycle.state == BMC_APP_RUNNING;
+    portEXIT_CRITICAL(&wire_lock);
+    return ready;
 }
 
 void bmc_runtime_status(char *out, size_t size)

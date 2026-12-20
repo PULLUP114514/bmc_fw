@@ -13,7 +13,7 @@ esp_err_t bmc_mainsys_set(bool enabled) { assert(enabled); return ESP_OK; }
 esp_err_t bmc_runtime_power_on(void) { return ESP_OK; }
 static bool staged_bmc, committed_bmc;
 static unsigned bmc_received, bmc_total, bmc_commits, bmc_reboots;
-static esp_err_t bmc_end_error;
+static esp_err_t bmc_end_error, bmc_commit_error;
 static bool reset_during_stage_write;
 esp_err_t bmc_ota_init(void) { return ESP_OK; }
 esp_err_t bmc_ota_stage_begin(uint32_t total_bytes, const uint8_t hash[32])
@@ -45,6 +45,8 @@ esp_err_t bmc_ota_commit(void)
     assert(app_ota_upload(part,sizeof(part))==ESP_ERR_INVALID_STATE);
     assert(app_ota_submit_frame((const uint8_t *)&next,sizeof(next))==ESP_ERR_INVALID_STATE);
     assert(finishing && !queued && !assembled);
+    assert(!mock_pending && pending);
+    if (bmc_commit_error) return bmc_commit_error;
     if(!committed_bmc)bmc_commits++;
     committed_bmc=true;
     return ESP_OK;
@@ -84,6 +86,7 @@ static void stage_bmc_image(bool http)
 {
     char response[256];
     assert(app_ota_command("ota-bmc", response, sizeof(response)) == ESP_OK);
+    assert(strstr(response, "combine=1"));
     assert(status.stage==APP_OTA_STAGE_BMC && requested && pending && local_mode);
     assert(app_ota_command("ota-finish", response, sizeof(response)) != ESP_OK);
     assert(app_ota_command("ota-reboot", response, sizeof(response)) != ESP_OK);
@@ -275,6 +278,71 @@ static void test_fast_ota(void)
     assert(!app_ota_fast_available());
 }
 
+static void transfer_nand(uint32_t dest, bool interrupted)
+{
+    char msg[256];
+    uint32_t size = dest == 2 ? (128u << 10) : (256u << 10);
+    assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_OK);
+    enter_updater();
+    app_ota_frame_t f = {.op=10, .session=42, .seq=1, .length=40};
+    memcpy(f.payload, &size, 4);
+    memcpy(f.payload + 4, &dest, 4);
+    upload(&f);
+    assert(mock_pending & nand_bit(dest));
+    ack(1, 0, 0);
+    uint32_t sent = 0, seq = 1;
+    while (sent < size) {
+        uint32_t n = size - sent < 1024 ? size - sent : 1024;
+        f = (app_ota_frame_t){.op=11, .session=42, .seq=++seq, .offset=sent, .length=n};
+        upload(&f);
+        sent += n;
+        ack(seq, sent, sent & ~((128u << 10) - 1));
+        if (interrupted && status.durable) return;
+    }
+    f = (app_ota_frame_t){.op=12, .session=42, .seq=++seq, .offset=size};
+    upload(&f);
+    ack(seq, size, size);
+    assert(status.state == 4);
+}
+
+static void test_nand_repair(void)
+{
+    char msg[256];
+    assert(repair_mask == 1);
+    assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_OK);
+    enter_updater();
+    app_ota_frame_t begin = {.op=10, .session=42, .seq=1, .length=40};
+    begin.payload[0] = 3;
+    begin.payload[4] = 1;
+    app_ota_seal(&begin);
+    nvs_fail_commit = true;
+    assert(app_ota_submit_frame((uint8_t *)&begin, sizeof(begin)) != ESP_OK);
+    assert(!queued && !ingress_busy && published == &idle_request);
+    nvs_fail_commit = false;
+    transfer_nand(1, true);
+    assert(status.durable == 131072 && status.consumed < total);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_OK);
+    incoming = NULL;
+    repair_mask = 0;
+    assert(app_ota_init() == ESP_OK && repair_mask == 1);
+    transfer_nand(2, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) != ESP_OK);
+    assert(mock_pending && pending && repair_mask == 1);
+    assert(app_ota_command("ota-status", msg, sizeof(msg)) == ESP_OK && strstr(msg, "repair=1"));
+    transfer_nand(1, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK && !mock_pending);
+
+    incoming = NULL;
+    mock_pending = 1;
+    assert(app_ota_init() == ESP_OK && repair_mask == NAND_ALL);
+    transfer_nand(1, false);
+    transfer_nand(2, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) != ESP_OK);
+    transfer_nand(3, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK && !mock_pending);
+    puts("BR-07: partial boot survived restart and rootfs END, legacy marker required full repair");
+}
+
 int main(void)
 {
     char msg[256];
@@ -285,6 +353,14 @@ int main(void)
     assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_ERR_NO_MEM);
     assert(!mock_hold && !mock_pending && !assembly && !requested);
     fail_staging = false;
+    nvs_fail_commit = true;
+    const char *entries[] = {"ota", "ota-rescue", "ota-bmc", "ota-abort"};
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        assert(app_ota_command(entries[i], msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+        assert(!mock_hold && !mock_slot && !pending && !mock_pending && !requested && !assembly);
+    }
+    nvs_fail_commit = false;
+    puts("BMC-30: failed NVS commit left D1s running, no hold or boot on all OTA entries");
     test_control_fifo();
     app_ota_frame_t hello = {.op=1,.arg=2};
     app_ota_seal(&hello); hello.crc ^= 1; receive(&hello, epoch);
@@ -323,6 +399,8 @@ int main(void)
     ack(3,3,3); assert(status.state == 4 && mock_pending);
     assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK);
     assert(!mock_pending && !requested);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+    assert(!mock_pending && !requested && transaction_finished);
     assert(app_ota_command("ota-rescue",msg,sizeof(msg)) == ESP_OK);
     assert(mock_slot && mock_pending);
     hello.arg=1; app_ota_seal(&hello); receive(&hello, epoch);
@@ -452,6 +530,7 @@ int main(void)
     app_ota_spi_reset();
     assert(xQueueSend(incoming, &queued_item, 0));
     receive_one();assert(!protocol_mode);
+    test_nand_repair();
     bounds=(app_ota_status_t){.stage=2};
     begin=(app_ota_frame_t){.op=10,.session=42,.seq=1,.length=40};
     dest=6;
@@ -484,15 +563,22 @@ int main(void)
             assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK && !mock_pending);
         }
     }
+    transfer_nand(3, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK);
     for(unsigned use_http=0;use_http<2;use_http++) {
         staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
         stage_bmc_image(use_http);
         if(use_http) {
             nvs_fail_commit=true;
             assert(app_ota_command("ota-finish",msg,sizeof(msg))!=ESP_OK);
-            assert(committed_bmc && finishing && pending && !transaction_finished);
+            assert(!committed_bmc && !bmc_commits && pending && mock_pending && !transaction_finished);
             assert(app_ota_command("ota-reboot",msg,sizeof(msg))!=ESP_OK);
             nvs_fail_commit=false;
+            bmc_commit_error=ESP_FAIL;
+            assert(app_ota_command("ota-finish",msg,sizeof(msg))==ESP_FAIL);
+            assert(!committed_bmc && !bmc_commits && pending && mock_pending && !transaction_finished);
+            bmc_commit_error=ESP_OK;
+            puts("BMC-29: NVS failure did not select slot, selection failure restored guard");
         }
         assert(app_ota_command("ota-finish",msg,sizeof(msg))==ESP_OK);
         assert(!pending && bmc_commits==1 && !bmc_reboots && transaction_finished);
@@ -501,17 +587,37 @@ int main(void)
         assert(app_ota_command("ota",msg,sizeof(msg))!=ESP_OK);
         assert(app_ota_command("ota-reboot",msg,sizeof(msg))==ESP_OK && bmc_reboots==1);
     }
+    staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
+    stage_bmc_image(false);
+    assert(app_ota_command("ota",msg,sizeof(msg)) != ESP_OK && staged_bmc);
+    assert(app_ota_command("ota-rescue",msg,sizeof(msg)) != ESP_OK && staged_bmc);
+    assert(app_ota_command("ota-abort",msg,sizeof(msg)) == ESP_OK && !staged_bmc);
+    transfer_nand(1, false);
+    assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK && !bmc_commits);
+    puts("FW-05: rejected implicit staged BMC, explicit abort + boot committed no BMC");
     for(unsigned fail=0;fail<2;fail++) {
         staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
         stage_bmc_image(false);
-        assert(app_ota_command("ota",msg,sizeof(msg))==ESP_OK && staged_bmc);
+        char combine[96];
+        snprintf(combine, sizeof(combine), "ota-combine %08x 5 %064x", 99, 0);
+        combine[19] = '2';
+        assert(app_ota_command(combine,msg,sizeof(msg)) != ESP_OK);
+        combine[19] = '3';
+        combine[86] = '1';
+        assert(app_ota_command(combine,msg,sizeof(msg)) != ESP_OK);
+        combine[86] = '0';
+        assert(app_ota_command(combine,msg,sizeof(msg)) == ESP_OK && staged_bmc);
         enter_updater();
         begin=(app_ota_frame_t){.op=10,.session=42,.seq=1,.length=40};
         size=3;dest=1;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
         upload(&begin);ack(1,0,0);
         data=(app_ota_frame_t){.op=11,.session=42,.seq=2,.length=3};upload(&data);ack(2,3,0);
         end=(app_ota_frame_t){.op=12,.session=42,.seq=3,.offset=3};upload(&end);ack(3,3,3);
-        begin.session=43;size=4;dest=3;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
+        assert(app_ota_command("ota-finish",msg,sizeof(msg)) != ESP_OK && !bmc_commits);
+        begin.session=43;
+        app_ota_seal(&begin);
+        assert(app_ota_submit_frame((uint8_t *)&begin, sizeof(begin)) != ESP_OK);
+        size=4;dest=3;memcpy(begin.payload,&size,4);memcpy(begin.payload+4,&dest,4);
         upload(&begin);
         app_ota_frame_t reply={.op=3,.session=43,.seq=1};app_ota_seal(&reply);receive(&reply,epoch);
         data=(app_ota_frame_t){.op=11,.session=43,.seq=2,.length=4};upload(&data);
@@ -541,4 +647,5 @@ int main(void)
     puts("standalone touch rejection, SPL rejection, DATA durability and END success/failure passed");
     puts("HTTP full-frame credit, exact retry, ingress ownership and reset generation passed");
     puts("CRC, fragmented credit, ACK bounds, durable END, pending, rescue and abort passed");
+    return 0;
 }

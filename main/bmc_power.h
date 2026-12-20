@@ -5,6 +5,8 @@
 
 esp_err_t bmc_power_init(void);
 bool bmc_mainsys_enabled(void);
+/* Stop Wi-Fi and block starts until a successful bmc_mainsys_set(true). */
+esp_err_t bmc_mainsys_prepare_off(void);
 esp_err_t bmc_mainsys_set(bool enabled);
 esp_err_t bmc_mainsys_force_off(void);
 

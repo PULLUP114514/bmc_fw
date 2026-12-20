@@ -20,3 +20,8 @@ class AppOtaHostTests(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
                             "-I", str(TESTS), str(TESTS / "app_ota_host.c"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+            if shutil.which("node"):
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
+                                "-I", str(TESTS), str(TESTS / "ota_page_host.c"), "-o", str(binary)], check=True)
+                subprocess.run(["node", str(TESTS / "test_ota_page.cjs"), str(binary),
+                                str(TESTS.parent / "web/ota.js")], check=True, timeout=20)

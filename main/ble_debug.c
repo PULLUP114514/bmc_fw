@@ -1141,6 +1141,15 @@ esp_err_t ble_debug_stop(void)
     return result;
 }
 
+/* Notifications and ATT responses both start in MSYS_1. The total in
+ * use is an upper bound on busy MSYS_1 blocks. Stop feeding the bulk queue
+ * early so control traffic can still get buffers. send_history will retry. */
+static bool stream_has_room(void)
+{
+    int used = os_msys_count() - os_msys_num_free();
+    return used < (CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT + 1) / 2;
+}
+
 static esp_err_t publish(const uint8_t *data, size_t len, bool log)
 {
     if (!data && len) return ESP_ERR_INVALID_ARG;
@@ -1158,6 +1167,7 @@ static esp_err_t publish(const uint8_t *data, size_t len, bool log)
         size_t chunk = (size_t)(cur_mtu - 3 - BLE_SEC_AEAD_OVERHEAD);
         if (chunk > BLE_SEC_MAX_PLAINTEXT) chunk = BLE_SEC_MAX_PLAINTEXT;
         if (chunk > len) chunk = len;
+        if (!stream_has_room()) return ESP_ERR_NO_MEM;
         uint8_t sealed[PAYLOAD_MAX];
         size_t slen = 0;
         if (!ble_sec_seal(serial, chr_id, data, chunk, sealed, sizeof(sealed), &slen))
@@ -1233,18 +1243,24 @@ static int pass_scan_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
-static bool configure_pass_tx(bool awake, uint32_t itvl_min_ms, uint32_t itvl_max_ms)
+static int configure_pass_tx(bool awake, uint32_t itvl_min_ms, uint32_t itvl_max_ms)
 {
+    /* Stop first so a failed stop cannot consume a pending card refresh. */
+    int rc;
+    if (ble_gap_ext_adv_active(BLE_INST_PASS)) {
+        rc = ble_gap_ext_adv_stop(BLE_INST_PASS);
+        if (rc) return rc;
+        if (ble_gap_ext_adv_active(BLE_INST_PASS)) return BLE_HS_EAGAIN;
+    }
     uint8_t adv_buf[BMC_PASS_MAX_ADV_BYTES];
     size_t adv_len = 0;
     if (!bmc_pass_build_tx_adv(awake, adv_buf, sizeof(adv_buf), &adv_len, NULL, true))
-        return false;
+        return BLE_HS_EINVAL;
     if (!pass_addr_ready) {
-        if (ble_hs_id_gen_rnd(1, &pass_rnd_addr)) return false;
+        rc = ble_hs_id_gen_rnd(1, &pass_rnd_addr);
+        if (rc) return rc;
         pass_addr_ready = true;
     }
-    if (ble_gap_ext_adv_active(BLE_INST_PASS))
-        (void)ble_gap_ext_adv_stop(BLE_INST_PASS);
 
     struct ble_gap_ext_adv_params params = {
         .connectable = 0,
@@ -1257,26 +1273,30 @@ static bool configure_pass_tx(bool awake, uint32_t itvl_min_ms, uint32_t itvl_ma
         .secondary_phy = BLE_HCI_LE_PHY_2M,
         .sid = 1,
     };
-    if (ble_gap_ext_adv_configure(BLE_INST_PASS, &params, NULL, pass_adv_event, NULL))
-        return false;
-    if (ble_gap_ext_adv_set_addr(BLE_INST_PASS, &pass_rnd_addr))
-        return false;
+    rc = ble_gap_ext_adv_configure(BLE_INST_PASS, &params, NULL, pass_adv_event, NULL);
+    if (rc) return rc;
+    rc = ble_gap_ext_adv_set_addr(BLE_INST_PASS, &pass_rnd_addr);
+    if (rc) return rc;
     struct os_mbuf *om = ble_hs_mbuf_from_flat(adv_buf, adv_len);
-    if (!om || ble_gap_ext_adv_set_data(BLE_INST_PASS, om))
-        return false;
-    return ble_gap_ext_adv_start(BLE_INST_PASS, 0, 0) == 0;
+    if (!om) return BLE_HS_ENOMEM;
+    rc = ble_gap_ext_adv_set_data(BLE_INST_PASS, om);
+    if (rc) return rc;
+    return ble_gap_ext_adv_start(BLE_INST_PASS, 0, 0);
 }
 
-static bool configure_pass_scan(uint8_t addr_type, uint16_t itvl_ms, uint16_t win_ms)
+static int configure_pass_scan(uint8_t addr_type, uint16_t itvl_ms, uint16_t win_ms)
 {
-    if (ble_gap_disc_active())
-        (void)ble_gap_disc_cancel();
+    if (ble_gap_disc_active()) {
+        int rc = ble_gap_disc_cancel();
+        if (rc) return rc;
+        if (ble_gap_disc_active()) return BLE_HS_EAGAIN;
+    }
     struct ble_gap_ext_disc_params uncoded = {
         .itvl = BLE_GAP_SCAN_ITVL_MS(itvl_ms),
         .window = BLE_GAP_SCAN_WIN_MS(win_ms),
         .passive = 1,
     };
-    return ble_gap_ext_disc(addr_type, 0, 0, 0, 0, 0, &uncoded, NULL, pass_scan_event, NULL) == 0;
+    return ble_gap_ext_disc(addr_type, 0, 0, 0, 0, 0, &uncoded, NULL, pass_scan_event, NULL);
 }
 
 void ble_debug_poll_pass(bool app_ready, bool high_throughput_busy)
@@ -1299,7 +1319,10 @@ void ble_debug_poll_pass(bool app_ready, bool high_throughput_busy)
     if (!synced) {
         applied_pass_adv_tier = BMC_PASS_RF_OFF;
         applied_pass_scan_tier = BMC_PASS_RF_OFF;
-        bmc_pass_set_rf_tier(BMC_PASS_RF_OFF);
+        bool adv_active = ble_gap_ext_adv_active(BLE_INST_PASS);
+        bool scan_active = ble_gap_disc_active();
+        bmc_pass_set_rf_status(BMC_PASS_RF_OFF, adv_active, scan_active,
+                               adv_active ? BLE_HS_ENOTSYNCED : 0, scan_active ? BLE_HS_ENOTSYNCED : 0);
         return;
     }
 
@@ -1311,37 +1334,42 @@ void ble_debug_poll_pass(bool app_ready, bool high_throughput_busy)
     bool busy = high_throughput_busy || ble_sec_need_fast_adv();
     bmc_pass_rf_tier_t target = global_off ? BMC_PASS_RF_OFF :
         bmc_pass_compute_rf_tier(app_ready, connected, busy);
-    bmc_pass_set_rf_tier(target);
-
     bool want_active = target == BMC_PASS_RF_L1 || target == BMC_PASS_RF_L2;
+    int adv_err = 0, scan_err = 0;
     if (!want_active) {
         if (ble_gap_ext_adv_active(BLE_INST_PASS))
-            (void)ble_gap_ext_adv_stop(BLE_INST_PASS);
-        applied_pass_adv_tier = BMC_PASS_RF_OFF;
+            adv_err = ble_gap_ext_adv_stop(BLE_INST_PASS);
         if (ble_gap_disc_active())
-            (void)ble_gap_disc_cancel();
-        applied_pass_scan_tier = BMC_PASS_RF_OFF;
-        return;
+            scan_err = ble_gap_disc_cancel();
+    } else {
+        uint8_t dummy[4];
+        size_t dummy_len = 0;
+        bool tx_dirty = false;
+        (void)bmc_pass_build_tx_adv(true, dummy, sizeof(dummy), &dummy_len, &tx_dirty, false);
+
+        if (!ble_gap_ext_adv_active(BLE_INST_PASS) || applied_pass_adv_tier != target || tx_dirty) {
+            uint32_t lo = target == BMC_PASS_RF_L1 ? 350 : 800;
+            uint32_t hi = target == BMC_PASS_RF_L1 ? 450 : 1000;
+            adv_err = configure_pass_tx(true, lo, hi);
+        }
+        if (!ble_gap_disc_active() || applied_pass_scan_tier != target) {
+            uint16_t itvl = target == BMC_PASS_RF_L1 ? 1000 : 4000;
+            uint16_t win  = target == BMC_PASS_RF_L1 ? 180  : 140;
+            scan_err = configure_pass_scan(own_addr_type, itvl, win);
+        }
     }
 
-    uint8_t dummy[4];
-    size_t dummy_len = 0;
-    bool tx_dirty = false;
-    (void)bmc_pass_build_tx_adv(true, dummy, sizeof(dummy), &dummy_len, &tx_dirty, false);
-
-    if (!ble_gap_ext_adv_active(BLE_INST_PASS) || applied_pass_adv_tier != target || tx_dirty) {
-        uint32_t lo = target == BMC_PASS_RF_L1 ? 350 : 800;
-        uint32_t hi = target == BMC_PASS_RF_L1 ? 450 : 1000;
-        if (configure_pass_tx(true, lo, hi))
-            applied_pass_adv_tier = target;
-    }
-
-    if (!ble_gap_disc_active() || applied_pass_scan_tier != target) {
-        uint16_t itvl = target == BMC_PASS_RF_L1 ? 1000 : 4000;
-        uint16_t win  = target == BMC_PASS_RF_L1 ? 180  : 140;
-        if (configure_pass_scan(own_addr_type, itvl, win))
-            applied_pass_scan_tier = target;
-    }
+    /* A successful return alone does not prove activity. Keep the old tier on
+     * failed stops, and forget it if a restart left that side inactive. */
+    bool adv_active = ble_gap_ext_adv_active(BLE_INST_PASS);
+    bool scan_active = ble_gap_disc_active();
+    if (!adv_err && adv_active != want_active) adv_err = BLE_HS_EAGAIN;
+    if (!scan_err && scan_active != want_active) scan_err = BLE_HS_EAGAIN;
+    if (!adv_active) applied_pass_adv_tier = BMC_PASS_RF_OFF;
+    else if (!adv_err) applied_pass_adv_tier = target;
+    if (!scan_active) applied_pass_scan_tier = BMC_PASS_RF_OFF;
+    else if (!scan_err) applied_pass_scan_tier = target;
+    bmc_pass_set_rf_status(target, adv_active, scan_active, adv_err, scan_err);
 }
 
 static void pocket_on_sync(void)

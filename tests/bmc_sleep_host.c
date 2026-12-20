@@ -288,8 +288,8 @@ int main(void)
     bmc_sleep_retain_key(rtc.custom, 700);
     assert(bmc_sleep_key_elapsed_ms() == 0);
     assert(!held[18] && !held[19] && !held[21]);
-    bmc_sleep_confirm_key_boot(false);
-    assert(!bmc_sleep_key_pending(rtc.custom) && bmc_recovery_d1s_attempts() == 1 &&
+    bmc_sleep_mark_awake();
+    assert(!bmc_sleep_key_pending(rtc.custom) && bmc_recovery_d1s_attempts() == 0 &&
            bmc_recovery_boot_attempts() == 0);
     fresh();
     levels[0] = 0;

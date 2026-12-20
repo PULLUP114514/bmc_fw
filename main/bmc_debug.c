@@ -105,26 +105,42 @@ static void replay(struct history *h)
 
 static void send_history(struct history *h, esp_err_t (*publish)(const uint8_t *, size_t))
 {
-    uint8_t bytes[244];
-    size_t maximum = ble_debug_mtu() > 3 ? ble_debug_mtu() - 3 : 20;
+    /* Advance the cursor after each accepted notification. A multi-packet
+     * publish may fail after its first packet is already on the air. */
+    uint8_t bytes[BLE_SEC_MAX_PLAINTEXT];
+    uint16_t mtu = ble_debug_mtu();
+    if (mtu <= 3 + BLE_SEC_AEAD_OVERHEAD) return;
+    size_t maximum = mtu - 3 - BLE_SEC_AEAD_OVERHEAD;
     if (maximum > sizeof(bytes)) maximum = sizeof(bytes);
-    portENTER_CRITICAL(&lock);
-    if (h->cursor < h->first) {
-        h->lost += h->first - h->cursor;
-        h->cursor = h->first;
-    }
-    uint64_t cursor = h->cursor;
-    size_t n = h->head - cursor;
-    if (n > maximum) n = maximum;
-    size_t pos = (size_t)cursor & (h->capacity - 1);
-    size_t first = n < h->capacity - pos ? n : h->capacity - pos;
-    memcpy(bytes, h->data + pos, first);
-    memcpy(bytes + first, h->data, n - first);
-    portEXIT_CRITICAL(&lock);
-    if (n && publish(bytes, n) == ESP_OK) {
+
+    /* One UART read can add 256 bytes. At the minimum supported MTU (128)
+     * three packets cover a full read; allow one extra to reduce backlog. */
+    for (unsigned packet = 0; packet < 4; ++packet) {
+        portENTER_CRITICAL(&lock);
+        if (h->cursor < h->first) {
+            h->lost += h->first - h->cursor;
+            h->cursor = h->first;
+        }
+        uint64_t cursor = h->cursor;
+        uint64_t pending = h->head - cursor;
+        /* A full 256-byte read leaves 32 bytes at MTU 247. Combine a
+         * short tail with the next read; always flush it on the next poll. */
+        if (packet && pending < maximum) {
+            portEXIT_CRITICAL(&lock);
+            return;
+        }
+        size_t n = pending > maximum ? maximum : (size_t)pending;
+        size_t pos = (size_t)cursor & (h->capacity - 1);
+        size_t first = n < h->capacity - pos ? n : h->capacity - pos;
+        memcpy(bytes, h->data + pos, first);
+        memcpy(bytes + first, h->data, n - first);
+        portEXIT_CRITICAL(&lock);
+        if (!n || publish(bytes, n) != ESP_OK) return;
+
         portENTER_CRITICAL(&lock);
         if (h->cursor == cursor) h->cursor += n;
         portEXIT_CRITICAL(&lock);
+        if (pending == n) return;
     }
 }
 
@@ -148,6 +164,35 @@ static void resize_uart_history(uint8_t *next, size_t capacity)
     if (old != uart_history) free(old);
 }
 
+static bool expand_uart_history(void)
+{
+    const size_t capacity = 32768;
+    if (uart_log.data != uart_history) return true;
+    uint8_t *next = malloc(capacity);
+    if (!next) return false;
+    resize_uart_history(next, capacity);
+    return true;
+}
+
+/* A connected phone may stall for more than 4 KiB (82 ms at 500 kbaud).
+ * Use the boot buffer on demand for these bursts. Leave room for Wi-Fi and
+ * release it after the terminal drains or unsubscribes. */
+static void tune_uart_history(bool subscribed, bool wifi, bool received)
+{
+    static int64_t last_rx, retry_at;
+    int64_t now = esp_timer_get_time();
+    if (received) last_rx = now;
+    uint64_t pending = uart_log.head - uart_log.cursor;
+    if (uart_log.data != uart_history) {
+        if (!subscribed || ((wifi || now - last_rx >= 1000000) && pending <= sizeof(uart_history)))
+            resize_uart_history(uart_history, sizeof(uart_history));
+    } else if (subscribed && !wifi && pending >= sizeof(uart_history) / 4 && now >= retry_at) {
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 65536 ||
+            !expand_uart_history())
+            retry_at = now + 1000000;
+    }
+}
+
 void bmc_debug_uart_boot_finished(void)
 {
     release_uart_history = true;
@@ -163,14 +208,8 @@ void IRAM_ATTR bmc_debug_uart_brom_reset(void)
 
 esp_err_t bmc_debug_set_uart_baud(unsigned baud)
 {
-    /* The ~16 KiB Linux boot burst can outrun a connected BLE subscriber.
-     * Return the extra history to Wi-Fi once its pending tail fits again. */
-    if (baud == 500000 && uart_log.data == uart_history) {
-        const size_t capacity = 32768;
-        uint8_t *next = malloc(capacity);
-        if (!next) return ESP_ERR_NO_MEM;
-        resize_uart_history(next, capacity);
-    }
+    /* Reserve the full Linux boot burst even without a subscriber. */
+    if (baud == 500000 && !expand_uart_history()) return ESP_ERR_NO_MEM;
     release_uart_history = true;
     esp_err_t err = uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(30) + 1);
     if (err == ESP_OK) err = uart_set_baudrate(UART_NUM_0, baud);
@@ -219,7 +258,8 @@ static bool escape_identity(const char *source, char *out, size_t capacity)
     return true;
 }
 
-static esp_err_t run_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
+static esp_err_t run_command(uint32_t ble_owner, const char *request, char *response,
+                             size_t capacity, uint64_t pass_owner)
 {
     if (!strcmp(request, "device-info")) {
         uint8_t mac[6];
@@ -279,7 +319,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
     if (!strcmp(request, "ble-adv-status") || !strncmp(request, "ble-adv ", 8))
         return ble_debug_adv_command(request, response, capacity);
     if (!strncmp(request, "ble-pass-", 9))
-        return bmc_pass_command(request, response, capacity);
+        return bmc_pass_command_from(pass_owner, request, response, capacity);
     if (!strncmp(request, "ble-pair-", 9) || !strcmp(request, "ble-bonds") ||
         !strncmp(request, "ble-unpair ", 11) || !strcmp(request, "ble-name") ||
         !strcmp(request, "ble-name-set") || !strncmp(request, "ble-name-set ", 13)) {
@@ -495,7 +535,7 @@ static esp_err_t local_command(const char *request, char *response, size_t capac
 {
     if (!strncmp(request, "ble-hid ", 8))
         return ble_display_input(request, bmc_link_display_owner(), response, capacity);
-    return run_command(0, request, response, capacity);
+    return run_command(0, request, response, capacity, 0);
 }
 
 static esp_err_t control_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
@@ -538,7 +578,7 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
     }
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ble_owner && ble_owner != ble_debug_connection_id() ? ESP_ERR_INVALID_STATE :
-                    run_command(ble_owner, request, response, capacity);
+                    run_command(ble_owner, request, response, capacity, ble_owner);
     xSemaphoreGive(control_lock);
     return err;
 }
@@ -574,7 +614,9 @@ esp_err_t bmc_debug_link_command(const char *request, char *response, size_t cap
     if (!control_lock || !request || !response || !capacity) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (bmc_link_session_valid(link_epoch)) err = run_command(0, request, response, capacity);
+    if (bmc_link_session_valid(link_epoch)) {
+        err = run_command(0, request, response, capacity, (UINT64_C(1) << 32) | link_epoch);
+    }
     else snprintf(response, capacity, "Wi-Fi session expired");
     xSemaphoreGive(control_lock);
     return err;
@@ -591,6 +633,15 @@ bool BmcDebugChargeAllowed(void)
 void BmcDebugChargeHandoff(void)
 {
     normal_boot_started_ms = esp_timer_get_time() / 1000;
+}
+
+/* Under control_lock. Repeated ROM resets must not postpone a running timeout. */
+void bmc_debug_watch_boot(void)
+{
+    if (!normal_boot_started_ms && boot_decided && !held && !sleep_preparing &&
+        !rescue_mode && !download_at && !spl_nand_is_fel() && !app_ota_pending() &&
+        !self_ota_active)
+        normal_boot_started_ms = esp_timer_get_time() / 1000;
 }
 
 bool BmcDebugDataGrowth(bool active)
@@ -739,23 +790,27 @@ static void debug_task(void *arg)
                 next_requested |= bmc_usb_next_rx(&next_match, bytes, n);
             } else {
                 finish_match = next_match = 0;
+                finish_requested = next_requested = false;
             }
         }
         if (xSemaphoreTake(control_lock, 0) == pdTRUE) {
-            if (next_requested) {
-                next_requested = false;
+            /* Keep complete frames across OTA contention, but never carry a
+             * request or partial match out of the current maintenance mode. */
+            if (sleep_preparing || !spl_nand_is_fel()) {
+                finish_match = next_match = 0;
+                finish_requested = next_requested = false;
+            } else if ((next_requested || finish_requested) && !self_ota_active &&
+                       !app_ota_pending() && !bmc_ota_committed()) {
                 /* Keep the live D1s bridge running until the host verifies the ESP image. */
-                if (fel_default && spl_nand_is_fel() && !sleep_preparing &&
-                    !self_ota_active && !app_ota_pending()) {
+                if (next_requested && fel_default) {
                     esp_err_t err = persist_mode(false);
                     ESP_LOGI(TAG, "USB next boot: %s", esp_err_to_name(err));
                 }
-            }
-            if (finish_requested) {
-                finish_requested = false;
-                if (spl_nand_is_fel() && !sleep_preparing && !self_ota_active && !app_ota_pending()) {
+                next_requested = false;
+                if (finish_requested) {
+                    finish_requested = false;
                     char response[64];
-                    esp_err_t err = run_command(0, "boot", response, sizeof(response));
+                    esp_err_t err = run_command(0, "boot", response, sizeof(response), 0);
                     ESP_LOGI(TAG, "USB maintenance complete: %s", esp_err_to_name(err));
                 }
             }
@@ -798,12 +853,11 @@ static void debug_task(void *arg)
                                     rescue_mode || self_ota_active || app_ota_pending() ||
                                     bmc_link_active() || bmc_files_stream_session() != 0);
                 bmc_link_poll_owner(ble_debug_connection_id());
-                if (ble_debug_uart_subscribed()) send_history(&uart_log, ble_debug_publish_uart);
+                bool terminal = ble_debug_uart_subscribed();
+                if (terminal) send_history(&uart_log, ble_debug_publish_uart);
                 if (ble_debug_log_subscribed()) send_history(&bmc_log, ble_debug_publish_log);
-                if (release_uart_history && uart_log.data != uart_history &&
-                    (!ble_debug_uart_subscribed() ||
-                     uart_log.head - uart_log.cursor <= sizeof(uart_history)))
-                    resize_uart_history(uart_history, sizeof(uart_history));
+                if (release_uart_history && (terminal || uart_log.data != uart_history))
+                    tune_uart_history(terminal, bmc_link_active(), n > 0);
             }
             ESP_ERROR_CHECK(esp_task_wdt_reset_user(control_watchdog));
             xSemaphoreGive(control_lock);
@@ -878,15 +932,17 @@ esp_err_t bmc_debug_init(bmc_boot_t boot)
     esp_err_t ble_error = ble_debug_init(&callbacks);
     log_heap("after BLE");
     ESP_RETURN_ON_ERROR(ble_error, TAG, "BLE");
-    bmc_recovery_mark_bmc_alive();
     ESP_RETURN_ON_ERROR(bmc_pm_radio_ready(), TAG, "BLE power management");
     if (boot != BMC_BOOT_DEFAULT) {
         if (boot == BMC_BOOT_KEY) bmc_runtime_resume_key_boot();
-        esp_err_t err = bmc_debug_boot_default(boot);
-        if (err != ESP_OK) ESP_LOGE(TAG, "Wake boot: %s", esp_err_to_name(err));
+        ESP_RETURN_ON_ERROR(bmc_debug_boot_default(boot), TAG, "Wake boot");
     }
     if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 7, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
+    /* The new task can already be handling READY. Serialize the RTC update. */
+    xSemaphoreTake(control_lock, portMAX_DELAY);
+    bmc_recovery_mark_bmc_alive();
+    xSemaphoreGive(control_lock);
     ESP_LOGI(TAG, "BLE debug ready; D1s UART capture armed");
     return ESP_OK;
 }

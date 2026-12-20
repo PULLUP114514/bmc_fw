@@ -25,8 +25,8 @@ unsigned bmc_lifecycle_request(struct bmc_lifecycle *s, unsigned op,
         if (!s->armed || s->state == BMC_APP_OFF) return 2;
     }
     /* Keep the first deadline on retries. A failed soft cut can be retried. */
-    if (s->state != BMC_APP_STOPPING || (s->charge_display && !s->shutdown_at))
-        s->shutdown_at = now_ms + 300;
+    if (s->state != BMC_APP_STOPPING || !s->shutdown_at)
+        s->shutdown_at = now_ms + BMC_SHUTDOWN_DELAY_MS;
     s->state = BMC_APP_STOPPING;
     return 0;
 }

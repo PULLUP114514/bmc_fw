@@ -128,14 +128,6 @@ uint64_t bmc_sleep_key_elapsed_ms(void)
     return 0;
 }
 
-void bmc_sleep_confirm_key_boot(bool app_ready)
-{
-    if (!app_ready) {
-        bmc_recovery_note_d1s_failure();
-    }
-    bmc_sleep_mark_awake();
-}
-
 static esp_err_t off_pins(void)
 {
     for (unsigned i = 0; i < sizeof(output_pins) / sizeof(output_pins[0]); ++i) {

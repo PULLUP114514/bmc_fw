@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack checked sunxi SPL images into the ESP32 d1s_spl partition."""
+"""Pack a legacy dual-slot SPL file for offline use only. Current ePass embeds SPLs in the BMC application."""
 
 import argparse
 from pathlib import Path
@@ -45,22 +45,10 @@ def pack_spls(images: list[bytes]) -> bytes:
     return bytes(partition)
 
 
-def partition_offset(value: str) -> int:
-    try:
-        offset = int(value, 0)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("expected an integer, e.g. 0x320000") from error
-    if offset < 0:
-        raise argparse.ArgumentTypeError("partition offset must be nonnegative")
-    return offset
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spl", nargs="+", type=Path, help="1..2 normal sunxi-spl.bin images; a single image fills both slots")
     parser.add_argument("-o", "--output", required=True, type=Path, help="512 KiB raw partition image")
-    parser.add_argument("--partition-offset", type=partition_offset, default=0x320000,
-                        help="ESP32 flash offset used only in printed instructions (default: 0x320000)")
     args = parser.parse_args()
     temporary = None
     try:
@@ -86,7 +74,8 @@ def main() -> None:
     print(f"Wrote {args.output}: {PARTITION_SIZE} bytes, {len(images)} occupied slot(s)")
     for index, spl in enumerate(images):
         print(f"  slot {index}: partition +0x{index * SLOT_SIZE:05x}, SPL {len(spl)} bytes")
-    print(f"Flash this raw image to ESP32 d1s_spl at offset 0x{args.partition_offset:x}; no flashing was performed.")
+    print("Offline legacy file only. Do not flash it to ePass: the old area stores boot_logo. "
+          "Update the BMC application to change the embedded SPLs.")
 
 
 if __name__ == "__main__":

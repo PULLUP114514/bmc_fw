@@ -1033,8 +1033,11 @@ int main(int argc, char **argv)
     memset(ap_password, 'f', 16); ap_password[16] = 0;
     last_error = -2147483647;
     snprintf(auth,sizeof(auth),"Bearer %s",token);
-    for(unsigned i=0;i<2;i++) {
-        const char *command=i ? "ota-reboot" : "ota-bmc";
+    char combine[88];
+    snprintf(combine, sizeof(combine), "ota-combine %08x 5 %064x", 99, 0);
+    const char *updates[] = {"ota-bmc", "ota-reboot", "ota-status", combine};
+    for(unsigned i=0;i<sizeof(updates)/sizeof(updates[0]);i++) {
+        const char *command=updates[i];
         unsigned old_calls=control_calls;
         r=request("/v1/control",auth,command,strlen(command));api(&r);
         assert(control_calls==old_calls+1 && !strncmp(r.response,"OK ",3));

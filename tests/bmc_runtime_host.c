@@ -8,11 +8,11 @@ __asm__(".global _binary_fr4_end\n.set _binary_fr4_end, _binary_fr4_start + 2000
 
 bool bmc_mainsys_enabled(void) { return mainsys; }
 static bool mock_ap, mock_sta, mock_ble;
-static bmc_pass_rf_tier_t mock_tier;
+static bool mock_scan;
 bool bmc_link_ap_active(void) { return mock_ap; }
 bool bmc_link_active(void) { return mock_ap || mock_sta; }
 bool ble_debug_connected(void) { return mock_ble; }
-bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void) { return mock_tier; }
+bool bmc_pass_scan_active(void) { return mock_scan; }
 esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capacity)
 {
     if (strcmp(cmd, "net-info")) return ESP_ERR_INVALID_ARG;
@@ -51,6 +51,8 @@ unsigned bmc_recovery_boot_attempts(void) { return 0; }
 static unsigned confirmed_boots;
 static uint64_t fake_key_age_ms;
 static unsigned charge_boots, charge_handoffs;
+static unsigned boot_watches;
+void bmc_debug_watch_boot(void) { ++boot_watches; }
 void BmcDebugChargeHandoff(void) { ++charge_handoffs; }
 static bool growing;
 bool BmcDebugDataGrowth(bool active) { growing = active; return true; }
@@ -72,11 +74,13 @@ esp_err_t SplNandBootCharge(void)
     return charge_error;
 }
 void bmc_sleep_mark_off(bool wait_release) { (void)wait_release; }
-void bmc_sleep_mark_awake(void) {}
+void bmc_sleep_mark_awake(void)
+{
+    if (lifecycle.state != BMC_APP_OFF && lifecycle.released) ++confirmed_boots;
+}
 void bmc_sleep_start_key_boot(void) {}
 uint64_t bmc_sleep_key_elapsed_ms(void) { return fake_key_age_ms; }
-void bmc_sleep_confirm_key_boot(bool app_ready) { (void)app_ready; ++confirmed_boots; }
-esp_err_t bmc_wifi_stop(void) { return stop_error; }
+esp_err_t bmc_mainsys_prepare_off(void) { return stop_error; }
 esp_err_t bmc_mainsys_force_off(void)
 {
     cuts++;
@@ -245,9 +249,9 @@ static void test_load_and_runtime(void)
     transact(2, lifecycle.epoch);
     assert(bmc_runtime_sample_load() == 0);
     mock_ble = true;
-    mock_tier = BMC_PASS_RF_L2;
+    mock_scan = true;
     assert(bmc_runtime_sample_load() == (BAT_LOAD_BLE | BAT_LOAD_SCAN));
-    mock_tier = BMC_PASS_RF_L3;
+    mock_scan = false;
     mock_sta = true;
     assert(bmc_runtime_sample_load() == (BAT_LOAD_STA | BAT_LOAD_BLE));
     mock_sta = mock_ble = false;
@@ -262,7 +266,7 @@ static void test_load_and_runtime(void)
     assert(bmc_runtime_sample_load() == BAT_LOAD_APP_OFF);
     fake_core = 0;
     mock_ap = false;
-    mock_tier = BMC_PASS_RF_OFF;
+    mock_scan = false;
     bmc_files_set_stream_session(0);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3656, .vbat_filt_mv = 3656,
         .soc_pct = 60, .estimated_ma = 340, .time_to_empty_s = 9586};
@@ -371,17 +375,34 @@ static void test_shutdown_and_reset(void)
 static void test_reset_during_ready(void)
 {
     fresh();
+    unsigned watches = boot_watches;
+    unsigned notes = awake_notes, marks = ready_marks;
+    uint32_t old_epoch = lifecycle.epoch;
+    receive_hook = bmc_runtime_boot_seen;
+    transact(2, old_epoch);
+    receive_hook = NULL;
+    assert(response[5] == 1 && response[6] == BMC_APP_RECOVERY && !(response[7] & 1));
+    assert(!lifecycle.armed && !file_allowed && !bmc_runtime_app_ready() && boot_performance);
+    assert(awake_notes == notes && ready_marks == marks);
+    advance(20);
+    assert(lifecycle.epoch != old_epoch && !file_allowed && !bmc_runtime_app_ready());
+    assert(boot_watches == watches + 1);
     transact(2, lifecycle.epoch);
-    assert(!boot_performance);
+    assert(!boot_performance && file_allowed && bmc_runtime_app_ready());
     unsigned previous_marks = ready_marks;
     receive_hook = bmc_runtime_boot_seen;
     transact(2, lifecycle.epoch);
     receive_hook = NULL;
     assert(boot_seen && boot_performance && ready_marks == previous_marks);
+    assert(response[5] == 1 && !file_allowed && !bmc_runtime_app_ready());
     advance(20);
     assert(!lifecycle.armed && boot_performance);
+    assert(boot_watches == watches + 2);
     transact(2, lifecycle.epoch);
     assert(lifecycle.armed && !boot_performance && ready_marks == previous_marks + 1);
+    bmc_runtime_boot_seen();
+    advance(1);
+    assert(boot_watches == watches + 3 && !bmc_runtime_app_ready());
 }
 
 static void test_button(void)
@@ -718,8 +739,10 @@ static void TestChargeBoot(void)
     assert(!charge_boots && cuts == 1);
     press();
     assert(charge_boots == 1 && !key_boot_active && !boots);
+    unsigned watches = boot_watches;
     bmc_runtime_boot_seen();
     advance(1);
+    assert(BmcRuntimeChargePending() && boot_watches == watches);
     release();
     assert(mainsys && !fake_core && cuts == 1 && !confirmed_boots);
     press();
@@ -786,21 +809,58 @@ static void test_failed_cut(void)
     assert(!response[5] && !lifecycle.armed);
     stop_error = ESP_FAIL;
     advance(300);
-    assert(!cuts && !holds && mainsys && !lifecycle.shutdown_at);
+    uint64_t retry_at = (uint64_t)(fake_us / 1000) + 300;
+    assert(!cuts && !holds && mainsys && lifecycle.shutdown_at == retry_at);
     assert(lifecycle.state == BMC_APP_STOPPING && !lifecycle.armed);
     stop_error = ESP_OK;
     transact(9, epoch);
-    assert(!response[5] && lifecycle.shutdown_at == (uint64_t)(fake_us / 1000) + 300);
+    assert(!response[5] && lifecycle.shutdown_at == retry_at);
     assert(!lifecycle.armed && ready_marks == marks && awake_notes == notes);
     advance(300);
     assert(cuts == 1 && holds == 1 && !mainsys && fake_core);
 
+    for (unsigned resend = 0; resend < 2; ++resend) {
+        fresh();
+        transact(2, lifecycle.epoch);
+        stop_error = ESP_FAIL;
+        transact(3, lifecycle.epoch);
+        advance(310);
+        retry_at = (uint64_t)(fake_us / 1000) + 300;
+        assert(!cuts && !holds && mainsys && !fake_core && lifecycle.shutdown_at == retry_at);
+        assert(lifecycle.state == BMC_APP_STOPPING && !file_allowed);
+        stop_error = ESP_OK;
+        if (resend) {
+            transact(3, lifecycle.epoch);
+            assert(!response[5] && lifecycle.shutdown_at == retry_at);
+        }
+        advance((unsigned)(retry_at - fake_us / 1000 - 1));
+        assert(!cuts && mainsys);
+        advance(1);
+        advance(2000);
+        assert(cuts == 1 && holds == 1 && !mainsys && fake_core && !lifecycle.shutdown_at);
+    }
     fresh();
     transact(2, lifecycle.epoch);
-    stop_error = ESP_FAIL;
     transact(3, lifecycle.epoch);
+    stop_error = ESP_FAIL;
+    for (int i = 0; i < 3; ++i) {
+        advance(300);
+        assert(!cuts && !holds && mainsys && lifecycle.shutdown_at == (uint64_t)(fake_us / 1000) + 300);
+    }
+    bmc_runtime_boot_seen();
+    stop_error = ESP_OK;
+    advance(310);
+    assert(!cuts && mainsys && !lifecycle.shutdown_at && !lifecycle.armed);
+    fresh();
+    transact(2, lifecycle.epoch);
+    transact(3, lifecycle.epoch);
+    stop_error = ESP_FAIL;
     advance(300);
-    assert(!cuts && !holds && mainsys && !fake_core && !lifecycle.shutdown_at);
+    press();
+    for (int i = 0; i < 49; ++i) advance(100);
+    assert(!cuts && !holds && mainsys && lifecycle.shutdown_at);
+    advance(100);
+    assert(cuts == 1 && holds == 1 && !mainsys && fake_core);
     fresh();
     transact(2, lifecycle.epoch);
     hold_error = ESP_FAIL;

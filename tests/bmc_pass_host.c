@@ -47,6 +47,15 @@ static size_t nvs_card_len;
 static uint8_t nvs_blocked_buf[256];
 static size_t nvs_blocked_len;
 static unsigned nvs_write_commits;
+static uint8_t undo_blob[4100];
+static size_t undo_size;
+static char flash_fault;
+static bool fail_io(char op)
+{
+    if (flash_fault != op) return false;
+    flash_fault = 0;
+    return true;
+}
 
 static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *out)
 {
@@ -56,10 +65,18 @@ static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *out)
 }
 static void nvs_close(nvs_handle_t h) { (void)h; }
 static esp_err_t nvs_commit(nvs_handle_t h) { assert(h == NVS_READWRITE); ++nvs_write_commits; return ESP_OK; }
-static uint8_t saved_flight;
+static uint8_t saved_flight, pending_clear;
+static const char *fail_key;
+static bool nvs_fault(const char *key)
+{
+    if (!fail_key || strcmp(key, fail_key)) return false;
+    fail_key = NULL;
+    return true;
+}
 static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 {
     (void)h;
+    if (!strcmp(k, "pending_clear")) { *v = pending_clear; return ESP_OK; }
     if (!strcmp(k, "flight")) { *v = saved_flight; return ESP_OK; }
     if (!strcmp(k, "activation")) { *v = nvs_activation; return ESP_OK; }
     if (!strcmp(k, "mode") && nvs_has_mode) { *v = nvs_mode_val; return ESP_OK; }
@@ -67,6 +84,8 @@ static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v)
 }
 static esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
+    if (!strcmp(k, "pending_clear")) { pending_clear = v; return ESP_OK; }
     if (!strcmp(k, "flight")) { saved_flight = v; return ESP_OK; }
     if (!strcmp(k, "activation")) {
         if (fail_activation_write) return ESP_FAIL;
@@ -81,6 +100,11 @@ static esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v)
 static esp_err_t nvs_get_blob(nvs_handle_t h, const char *k, void *out, size_t *len)
 {
     (void)h;
+    if (!strcmp(k, "page_undo") && undo_size) {
+        if (out) { assert(*len >= undo_size); memcpy(out, undo_blob, undo_size); }
+        *len = undo_size;
+        return ESP_OK;
+    }
     if (!strcmp(k, "card") && nvs_has_card) {
         assert(*len >= nvs_card_len);
         memcpy(out, nvs_card_buf, nvs_card_len);
@@ -97,7 +121,15 @@ static esp_err_t nvs_get_blob(nvs_handle_t h, const char *k, void *out, size_t *
 }
 static esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *data, size_t len)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
     assert(h == NVS_READWRITE);
+    if (!strcmp(k, "page_undo")) {
+        if (fail_io('N')) return ESP_FAIL;
+        assert(len <= sizeof(undo_blob));
+        memcpy(undo_blob, data, len);
+        undo_size = len;
+        return ESP_OK;
+    }
     if (!strcmp(k, "card")) {
         memcpy(nvs_card_buf, data, len);
         nvs_card_len = len;
@@ -114,7 +146,13 @@ static esp_err_t nvs_set_blob(nvs_handle_t h, const char *k, const void *data, s
 }
 static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k)
 {
+    if (nvs_fault(k)) return ESP_FAIL;
     assert(h == NVS_READWRITE);
+    if (!strcmp(k, "page_undo")) {
+        if (fail_io('C')) return ESP_FAIL;
+        undo_size = 0;
+        return ESP_OK;
+    }
     if (!strcmp(k, "card")) { nvs_has_card = false; nvs_card_len = 0; return ESP_OK; }
     if (!strcmp(k, "blocked")) { nvs_has_blocked = false; nvs_blocked_len = 0; return ESP_OK; }
     return ESP_ERR_NVS_NOT_FOUND;
@@ -133,12 +171,14 @@ static const esp_partition_t *esp_partition_find_first(int type, int subtype, co
 static esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *dst, size_t len)
 {
     assert(p == &fake_part && off + len <= FAKE_STORAGE_SIZE);
+    if (fail_io('R')) return ESP_FAIL;
     memcpy(dst, fake_flash + off, len);
     return ESP_OK;
 }
 static esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *src, size_t len)
 {
     assert(p == &fake_part && off + len <= FAKE_STORAGE_SIZE);
+    if (fail_io('W')) return ESP_FAIL;
     const uint8_t *s = src;
     for (size_t i = 0; i < len; ++i)
         fake_flash[off + i] &= s[i];
@@ -147,6 +187,7 @@ static esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const
 static esp_err_t esp_partition_erase_range(const esp_partition_t *p, size_t off, size_t len)
 {
     assert(p == &fake_part && (off % 4096u) == 0 && (len % 4096u) == 0 && off + len <= FAKE_STORAGE_SIZE);
+    if (fail_io('E')) return ESP_FAIL;
     memset(fake_flash + off, 0xff, len);
     return ESP_OK;
 }
@@ -186,6 +227,243 @@ static void stage_and_commit_card(const uint8_t *card, size_t len)
     }
     snprintf(cmd, sizeof(cmd), "ble-pass-commit %zu", len);
     assert(bmc_pass_command(cmd, reply, sizeof(reply)) == ESP_OK);
+}
+
+static void pass_cold_boot(void)
+{
+    memset(&rtc_state, 0, sizeof(rtc_state));
+    pass_initialized = false;
+    bmc_pass_init(false);
+}
+
+static bool add_peer(unsigned i, size_t body)
+{
+    uint8_t frame[480], adv[512];
+    size_t size, len = make_card(0x6000000000000000ULL + i, 0, body, (uint8_t)i, frame);
+    assert(bmc_pass_encode_adv(frame, len, true, adv, sizeof(adv), &size));
+    return bmc_pass_ingest_adv(adv, size, -55, 1770010000, NULL);
+}
+
+static void test_ring_rotation(void)
+{
+    char reply[1024];
+    for (const char *p = "REWN-"; *p; ++p) {
+        assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+        for (unsigned i = 1; i <= 94; ++i) assert(add_peer(i, 180));
+        assert(rtc_state.flash_records == 72 && rtc_state.arena_records == 22);
+        bmc_pass_rtc_t before = rtc_state;
+        uint8_t image[FAKE_STORAGE_SIZE];
+        memcpy(image, fake_flash, sizeof(image));
+        bool fault = *p != '-';
+        if (fault) flash_fault = *p;
+        assert(add_peer(95, 180) == !fault && !flash_fault);
+        if (fault) {
+            assert(!memcmp(&before, &rtc_state, sizeof(before)));
+            assert(!memcmp(image, fake_flash, sizeof(image)));
+            flash_fault = *p;
+            assert(!add_peer(73, 468) && !flash_fault);
+            assert(!memcmp(&before, &rtc_state, sizeof(before)));
+            assert(!memcmp(image, fake_flash, sizeof(image)));
+        }
+        assert(bmc_pass_unread_count() == (fault ? 94 : 77));
+        pass_cold_boot();
+        assert(bmc_pass_unread_count() == 72);
+    }
+}
+
+static void two_on_flash(void)
+{
+    char reply[1024];
+    assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+    pass_cold_boot();
+    assert(add_peer(1, 180) && add_peer(2, 180));
+    assert(spill_arena_to_flash_locked());
+    rtc_seal();
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+}
+
+static void test_ack_read_errors(void)
+{
+    char reply[1024];
+    two_on_flash();
+    flash_fault = 'R';
+    assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_FAIL);
+    assert(!flash_fault && bmc_pass_unread_count() == 2);
+    assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_OK);
+    assert(bmc_pass_unread_count() == 1 && strstr(reply, "\"seq\":2"));
+    pass_cold_boot();
+    assert(bmc_pass_unread_count() == 1);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    flash_fault = 'E';
+    assert(bmc_pass_command("ble-pass-pop 2", reply, sizeof(reply)) == ESP_FAIL);
+    assert(!flash_fault && bmc_pass_unread_count() == 1);
+    assert(bmc_pass_command("ble-pass-pop 2", reply, sizeof(reply)) == ESP_OK);
+    assert(!bmc_pass_unread_count());
+}
+
+static void test_partial_ack(void)
+{
+    char reply[1024];
+    for (const char *f = "EWNC"; *f; ++f) {
+        two_on_flash();
+        flash_fault = *f;
+        assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_FAIL);
+        assert(!flash_fault && bmc_pass_unread_count() == 2);
+        pass_cold_boot();
+        assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+        assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            assert(bmc_pass_command("ble-pass-pop 1", reply, sizeof(reply)) == ESP_OK);
+            assert(bmc_pass_unread_count() == 1 && strstr(reply, "\"seq\":2"));
+        }
+        pass_cold_boot();
+        assert(bmc_pass_unread_count() == 1);
+    }
+    /* Power loss after erase with durable undo, followed by one failed restore. */
+    two_on_flash();
+    pass_undo_t undo = {.slot = 0};
+    memcpy(&undo.page, fake_flash, sizeof(undo.page));
+    assert(save_nvs_blob("page_undo", &undo, sizeof(undo)) == ESP_OK);
+    memset(fake_flash, 0xff, sizeof(undo.page));
+    flash_fault = 'W';
+    pass_cold_boot();
+    assert(undo_size && !flash_fault);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    assert(!undo_size && bmc_pass_unread_count() == 2);
+    assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+}
+
+static void test_pop_gap(void)
+{
+    char reply[2048];
+    two_on_flash();
+    assert(add_peer(3, 180) && add_peer(4, 180));
+    assert(spill_arena_to_flash_locked());
+    rtc_seal();
+    assert(add_peer(5, 180));
+    flash_fault = 'R';
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_FAIL);
+    assert(!flash_fault && !strstr(reply, "\"seq\""));
+    assert(bmc_pass_command("ble-pass-pop 4", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_unread_count() == 5);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, 420) == ESP_OK);
+    assert(strstr(reply, "\"seq\":1") && !strstr(reply, "\"seq\":2"));
+    assert(bmc_pass_command("ble-pass-pop 2", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    const char *pos = reply;
+    for (unsigned i = 1; i <= 5; ++i) {
+        pos = strstr(pos, "\"seq\":");
+        assert(pos && strtoul(pos + 6, NULL, 10) == i);
+        ++pos;
+    }
+    assert(bmc_pass_command("ble-pass-pop 5", reply, sizeof(reply)) == ESP_OK);
+    pass_cold_boot();
+    assert(!bmc_pass_unread_count());
+}
+
+static void test_card_owner(void)
+{
+    char reply[1024], put[180], commit[48], part[145];
+    uint8_t a[152], b[152];
+    make_card(33, 0, 140, 1, a);
+    make_card(33, 0, 140, 2, b);
+    snprintf(commit, sizeof(commit), "ble-pass-commit %u", (unsigned)sizeof(a));
+    for (unsigned initial = 0; initial <= 1; ++initial) {
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            uint64_t owner = initial ^ pass;
+            const uint8_t *card = pass ? b : a;
+            for (size_t off = 0; off < sizeof(a); off += 108) {
+                assert(base64_encode(card + off, off ? 44 : 108, part, sizeof(part)));
+                snprintf(put, sizeof(put), "ble-pass-put %zu b64:%s", off, part);
+                assert(bmc_pass_command_from(owner, put, reply, sizeof(reply)) == ESP_OK);
+                if (!off) assert(bmc_pass_command_from(owner, put, reply, sizeof(reply)) == ESP_OK);
+            }
+        }
+        unsigned writes = nvs_write_commits;
+        assert(bmc_pass_command_from(initial, commit, reply, sizeof(reply)) != ESP_OK);
+        assert(writes == nvs_write_commits);
+        assert(bmc_pass_command_from(initial ^ 1, commit, reply, sizeof(reply)) == ESP_OK);
+        assert(!memcmp(rtc_state.own_frame, b, sizeof(b)));
+        assert(bmc_pass_command_from(initial ^ 1, commit, reply, sizeof(reply)) != ESP_OK);
+    }
+    assert(bmc_pass_command(put, reply, sizeof(reply)) != ESP_OK);  /* missing start */
+    for (int i = 0; i < 2; ++i) {
+        assert(base64_encode(i ? b : a, 108, part, sizeof(part)));
+        snprintf(put, sizeof(put), "ble-pass-put 0 b64:%s", part);
+        assert((bmc_pass_command(put, reply, sizeof(reply)) == ESP_OK) == !i);
+    }
+    assert(bmc_pass_command(commit, reply, sizeof(reply)) != ESP_OK);
+    stage_and_commit_card(a, sizeof(a));
+    pass_cold_boot();
+    assert(!memcmp(rtc_state.own_frame, a, sizeof(a)));
+}
+
+static void test_clear_retry(void)
+{
+    char reply[1024];
+    for (int reboot = 0; reboot <= 1; ++reboot) {
+        two_on_flash();
+        assert(add_peer(3, 180) && spill_arena_to_flash_locked());
+        rtc_seal();
+        flash_fault = 'E';
+        assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) != ESP_OK);
+        assert(!flash_fault && pending_clear);
+        assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) != ESP_OK);
+        if (reboot) pass_cold_boot();
+        else assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+        assert(!pending_clear && bmc_pass_unread_count() == 0);
+        pass_cold_boot();
+        assert(!bmc_pass_unread_count() && bmc_pass_is_configured());
+    }
+}
+
+static void test_reset_recovery(void)
+{
+    const char *keys[] = {"activation", "mode", "card", "blocked"};
+    char reply[1024];
+    uint8_t frame[152];
+    make_card(44, 0, 140, 1, frame);
+    for (unsigned i = 0; i < 4; ++i) {
+        stage_and_commit_card(frame, sizeof(frame));
+        assert(bmc_pass_command("ble-pass-mode awake", reply, sizeof(reply)) == ESP_OK);
+        assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) == ESP_OK);
+        assert(bmc_pass_command("ble-pass-block 0000000000000001", reply, sizeof(reply)) == ESP_OK);
+        fail_key = keys[i];
+        assert(bmc_pass_command("ble-pass-reset", reply, sizeof(reply)) != ESP_OK);
+        assert(!fail_key && pending_clear == CLEAR_ALL && !pass_enabled_locked());
+        assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) != ESP_OK);
+        pass_cold_boot();
+        assert(!pending_clear && !nvs_activation && nvs_mode_val == BMC_PASS_AUTO);
+        assert(!nvs_has_blocked && !nvs_has_card && !rtc_state.own_len && !rtc_state.blocked_count);
+        assert(!rtc_state.activation && rtc_state.mode == BMC_PASS_AUTO);
+        assert(bmc_pass_command("ble-pass-reset", reply, sizeof(reply)) == ESP_OK);
+    }
+}
+
+static void test_block_retry(void)
+{
+    char reply[1024];
+    const char *block = "ble-pass-block 6000000000000001";
+    const char *ops[] = {block, "ble-pass-unblock 6000000000000001", "ble-pass-unblock all"};
+    uint8_t frame[152];
+    make_card(44, 0, 140, 1, frame);
+    stage_and_commit_card(frame, sizeof(frame));
+    assert(bmc_pass_command("ble-pass-enable on confirm", reply, sizeof(reply)) == ESP_OK);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+        if (i) assert(bmc_pass_command(block, reply, sizeof(reply)) == ESP_OK);
+        else assert(add_peer(1, 180));
+        fail_key = "blocked";
+        unsigned before = nvs_write_commits;
+        assert(bmc_pass_command(ops[i], reply, sizeof(reply)) == ESP_FAIL);
+        assert(!fail_key && nvs_write_commits == before);
+        assert(rtc_state.blocked_count == !!i && rtc_state.arena_records == !i);
+        assert(bmc_pass_command(ops[i], reply, sizeof(reply)) == ESP_OK);
+        assert(nvs_write_commits == before + 1 && !rtc_state.arena_records);
+        pass_cold_boot();
+        assert(rtc_state.blocked_count == !i);
+    }
 }
 
 int main(void)
@@ -408,6 +686,14 @@ int main(void)
     assert(bmc_pass_ingest_ext_disc(addr_a, 1, BMC_PASS_EXT_DISC_COMPLETE, adv + 458, 31, -68, 1770050000u, &fresh));
     assert(fresh && bmc_pass_unread_count() == 1);
 
+    test_ring_rotation();
+    test_ack_read_errors();
+    test_partial_ack();
+    test_pop_gap();
+    test_card_owner();
+    test_clear_retry();
+    test_reset_recovery();
+    test_block_retry();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }
