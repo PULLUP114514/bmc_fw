@@ -8,7 +8,8 @@ static uint8_t regs[12] = {0x17, 0x1a, 0xa2, 0x22, 0xb3, 0x97, 0x66, 0x4c, 0, 0,
 static const uint8_t masks[] = {0x1f, 0x30, 0x3f, 0xff, 0xf8, 0xbc};
 static uint8_t values[] = {0x04, 0x10, 0x08, 0x10, 0x58, 0x8c};
 static int operations, writes, adds, fail_at, drop_reg = -1;
-static bool bus_down, boost_starts;
+static bool bus_down, boost_starts, boost_fault;
+static unsigned status_reads;
 
 static void assert_profile(void)
 {
@@ -46,7 +47,8 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t dev,
     (void)timeout;
     if (failed()) return ESP_ERR_TIMEOUT;
     *rx = regs[*tx];
-    if (*tx == 9) regs[9] = 0;
+    if (*tx == 8) ++status_reads;
+    if (*tx == 9) regs[9] = boost_fault ? 0x40 : 0;
     return ESP_OK;
 }
 
@@ -147,6 +149,28 @@ int main(int argc, char **argv)
         boost_starts = true;
         assert(bq25601_set_otg(true) == ESP_OK);
         int before = writes;
+        unsigned reads = status_reads;
+        assert(bq25601_set_otg(true) == ESP_OK && writes == before && status_reads > reads);
+        regs[8] = 0x24;
+        reads = status_reads;
+        assert(bq25601_set_otg(true) == ESP_ERR_INVALID_STATE && status_reads > reads);
+        bool external = false;
+        assert(Bq25601ReadExternalPower(&external) == ESP_OK && external);
+        assert_config();
+        assert(bq25601_set_otg(true) == ESP_ERR_INVALID_STATE);
+        printf("otg-on REG08=0x%02x external=%d mode=0x%02x\n", regs[8], external, regs[1] & 0x30);
+        regs[8] = 0;
+        assert(bq25601_set_otg(true) == ESP_OK);
+        boost_fault = true;
+        assert(bq25601_set_otg(true) == ESP_ERR_INVALID_STATE && !(regs[1] & 0x30));
+        boost_fault = false;
+        assert(bq25601_poll() == ESP_OK);
+        assert(bq25601_set_otg(true) == ESP_OK);
+        fail_at = operations + 9; /* Seven config bytes, input, then REG08. */
+        assert(bq25601_set_otg(true) == ESP_ERR_TIMEOUT && !(regs[1] & 0x30));
+        assert(bq25601_poll() == ESP_OK);
+        assert(bq25601_set_otg(true) == ESP_OK);
+        before = writes;
         assert(bq25601_poll() == ESP_OK && writes == before);
         assert(bq25601_set_otg(false) == ESP_OK);
         assert_config();

@@ -274,11 +274,19 @@ static esp_err_t set_otg_locked(bool enable)
         err = init_locked();
         if (err != ESP_OK) return err;
     }
-    if (!enable && s_otg) return configure_locked();
-    if (!enable || s_otg) return ESP_OK;
+    if (!enable) return s_otg ? configure_locked() : ESP_OK;
 
     uint8_t vbus;
     bq25601_status_t status;
+    if (s_otg) {
+        /* REG01 can still request boost after the actual VBUS source changed. */
+        err = status_read_locked(&status);
+        if (err != ESP_OK) return fail_closed(err);
+        if (status.fault & BQ25601_BOOST_FAULT) return fail_closed(ESP_ERR_INVALID_STATE);
+        if (status.vbus == BQ25601_VBUS_USB_OTG) return ESP_OK;
+        err = configure_locked();
+        return err == ESP_OK ? ESP_ERR_INVALID_STATE : err;
+    }
     ESP_RETURN_ON_ERROR(status_read_locked(&status), TAG, "OTG input state");
     ESP_RETURN_ON_ERROR(reg_read(BQ25601_REG_VBUS, &vbus), TAG, "OTG VBUS state");
     if (status.power_good || status.vbus != BQ25601_VBUS_NONE || (vbus & BQ25601_VBUS_GOOD))
