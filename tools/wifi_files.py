@@ -18,7 +18,7 @@ HEADER = struct.Struct('<IHHIIQII')
 FRAME_SIZE = 1948
 DATA_SIZE = FRAME_SIZE - HEADER.size
 MAX_BURST_FRAME = 12288
-STAT, READ, WRITE, LIST, MKDIR, REMOVE, RENAME, TRUNCATE, DEVINFO, RELOAD_ASSETS = range(1, 11)
+STAT, READ, WRITE, LIST, MKDIR, REMOVE, RENAME, TRUNCATE, DEVINFO, RELOAD_ASSETS, CREATE_EXCL = range(1, 12)
 
 
 class _Connection(http.client.HTTPConnection):
@@ -186,28 +186,55 @@ class Client:
             offset = next_offset
 
     def put(self, local, remote):
-        path_length = len(os.fsencode(remote))
-        if path_length > DATA_SIZE:
+        name = os.fsencode(remote)
+        if not name or name.endswith(b'/') or b'\0' in name:
+            raise ValueError('需要完整的远端文件名')
+        if b'/' not in name:
+            name = b'./' + name
+        stage = name[:name.rindex(b'/') + 1] + b'.epass-upload-' + secrets.token_hex(8).encode()
+        if len(stage) + len(name) > DATA_SIZE:
+            raise ValueError('目标和暂存路径合计过长，无法安全提交')
+        chunk_size = self.burst_size - HEADER.size - len(stage)
+        if chunk_size <= 0:
             raise ValueError('路径过长，无法写入数据')
-        with open(local, 'rb') as source:
-            chunk_size = self.burst_size - HEADER.size - path_length
-            if chunk_size <= 0:
-                raise ValueError('路径过长，无法写入数据')
-            self.call(TRUNCATE, remote, 0)
-            offset = 0
-            while True:
-                requests, position = [], offset
-                for _ in range(16):
-                    data = source.read(chunk_size)
-                    if not data:
-                        break
-                    requests.append((WRITE, remote, position, len(data), data))
-                    position += len(data)
-                if not requests:
-                    break
-                for _, offset, _ in self.batch(requests):
+        created = False
+        try:
+            with open(local, 'rb') as source:
+                initial = os.fstat(source.fileno())
+                if not stat.S_ISREG(initial.st_mode):
+                    raise ValueError('上传源必须是普通文件')
+                self.call(CREATE_EXCL, stage)
+                created = True
+                offset = 0
+                while offset < initial.st_size:
+                    requests, position = [], offset
+                    for _ in range(16):
+                        size = min(chunk_size, initial.st_size - position)
+                        if not size:
+                            break
+                        data = source.read(size)
+                        if len(data) != size:
+                            raise RuntimeError('上传期间本机文件长度改变')
+                        requests.append((WRITE, stage, position, size, data))
+                        position += size
+                    self.batch(requests)  # _decode checks every write offset and byte count.
+                    offset = position
+                final = os.fstat(source.fileno())
+                if (final.st_size, final.st_mtime_ns) != (initial.st_size, initial.st_mtime_ns):
+                    raise RuntimeError('上传期间本机文件已改变')
+            if self.stat(stage)['size'] != offset:
+                raise RuntimeError('远端暂存文件长度不符')
+            self.call(RENAME, stage, count=len(name), data=name)
+            created = False
+            return offset
+        finally:
+            if created:
+                try:
+                    self.call(REMOVE, stage)
+                except (OSError, RuntimeError, http.client.HTTPException):
+                    # A lost rename reply may mean this handle was already consumed.
+                    # Never remove the destination or retry the commit.
                     pass
-        return offset
 
     def get(self, remote, local):
         info = self.stat(remote)
