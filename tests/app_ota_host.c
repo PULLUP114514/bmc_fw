@@ -277,6 +277,71 @@ static void test_fast_ota(void)
     assert(!app_ota_fast_available());
 }
 
+static void transfer_nand(uint32_t dest, bool interrupted)
+{
+    char msg[256];
+    uint32_t size = dest == 2 ? (128u << 10) : (256u << 10);
+    assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_OK);
+    enter_updater();
+    app_ota_frame_t f = {.op=10, .session=42, .seq=1, .length=40};
+    memcpy(f.payload, &size, 4);
+    memcpy(f.payload + 4, &dest, 4);
+    upload(&f);
+    assert(mock_pending & nand_bit(dest));
+    ack(1, 0, 0);
+    uint32_t sent = 0, seq = 1;
+    while (sent < size) {
+        uint32_t n = size - sent < 1024 ? size - sent : 1024;
+        f = (app_ota_frame_t){.op=11, .session=42, .seq=++seq, .offset=sent, .length=n};
+        upload(&f);
+        sent += n;
+        ack(seq, sent, sent & ~((128u << 10) - 1));
+        if (interrupted && status.durable) return;
+    }
+    f = (app_ota_frame_t){.op=12, .session=42, .seq=++seq, .offset=size};
+    upload(&f);
+    ack(seq, size, size);
+    assert(status.state == 4);
+}
+
+static void test_nand_repair(void)
+{
+    char msg[256];
+    assert(repair_mask == 1);
+    assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_OK);
+    enter_updater();
+    app_ota_frame_t begin = {.op=10, .session=42, .seq=1, .length=40};
+    begin.payload[0] = 3;
+    begin.payload[4] = 1;
+    app_ota_seal(&begin);
+    nvs_fail_commit = true;
+    assert(app_ota_submit_frame((uint8_t *)&begin, sizeof(begin)) != ESP_OK);
+    assert(!queued && !ingress_busy && published == &idle_request);
+    nvs_fail_commit = false;
+    transfer_nand(1, true);
+    assert(status.durable == 131072 && status.consumed < total);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_OK);
+    incoming = NULL;
+    repair_mask = 0;
+    assert(app_ota_init() == ESP_OK && repair_mask == 1);
+    transfer_nand(2, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) != ESP_OK);
+    assert(mock_pending && pending && repair_mask == 1);
+    assert(app_ota_command("ota-status", msg, sizeof(msg)) == ESP_OK && strstr(msg, "repair=1"));
+    transfer_nand(1, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK && !mock_pending);
+
+    incoming = NULL;
+    mock_pending = 1;
+    assert(app_ota_init() == ESP_OK && repair_mask == NAND_ALL);
+    transfer_nand(1, false);
+    transfer_nand(2, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) != ESP_OK);
+    transfer_nand(3, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK && !mock_pending);
+    puts("BR-07: partial boot survived restart and rootfs END, legacy marker required full repair");
+}
+
 int main(void)
 {
     char msg[256];
@@ -462,6 +527,7 @@ int main(void)
     app_ota_spi_reset();
     assert(xQueueSend(incoming, &queued_item, 0));
     receive_one();assert(!protocol_mode);
+    test_nand_repair();
     bounds=(app_ota_status_t){.stage=2};
     begin=(app_ota_frame_t){.op=10,.session=42,.seq=1,.length=40};
     dest=6;
@@ -494,6 +560,8 @@ int main(void)
             assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK && !mock_pending);
         }
     }
+    transfer_nand(3, false);
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_OK);
     for(unsigned use_http=0;use_http<2;use_http++) {
         staged_bmc=committed_bmc=false; bmc_total=bmc_commits=bmc_reboots=0;
         stage_bmc_image(use_http);
