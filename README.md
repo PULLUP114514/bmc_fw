@@ -160,6 +160,13 @@ srgnboot 识别 `charge=1` 后直接显示充电动画。该字段独立于 Linu
 倒计时，开始普通开机的 30 秒 READY 等待。重复上报不会重新计时。
 只有主界面发出 READY 才确认启动成功。
 
+### 用户卷扩容
+
+Linux 的 preinit 在迁移旧 UBIFS 前通过 SPI0 控制请求发送 `boot-grow-start`，
+将本轮等待 APP READY 的时限设为从请求起 5 分钟。结束时发送 `boot-grow-done`，
+恢复从当前时刻起 30 秒的等待。仅普通启动、epoch 匹配、未 READY 且未进入 FEL 时受理。
+这两个请求均不确认启动成功，也不清除恢复计数。需要配套的 Linux 控制命令和 preinit。
+
 ### 休眠与恢复
 
 bootloader 与应用共享 16 字节 custom RTC 区域：两层恢复计数（低 4 位记录 C3 自身早期崩溃，满 3 次由 bootloader 兜底进入 ESP ROM 下载；高 4 位记录 D1s 未达 `APP READY` 的连续启动失败，满 3 次由 BMC 应用进入统一齿轮救援态）、休眠标记及反码、

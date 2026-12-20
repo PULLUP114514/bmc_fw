@@ -386,6 +386,10 @@ static void receive(uint64_t now)
         memset(control_reply, 0, CONTROL_REPLY_SIZE);
         if (!strncmp(command, "boot-uart-", 10)) {
             result = boot_uart_command(command, control_reply, CONTROL_REPLY_SIZE, now);
+        } else if (!strcmp(command, "boot-grow-start") || !strcmp(command, "boot-grow-done")) {
+            result = lifecycle.state == BMC_APP_RECOVERY && !lifecycle.armed &&
+                     !lifecycle.charge_display && !fel_sequence && !spl_nand_is_fel() &&
+                     BmcDebugDataGrowth(!strcmp(command, "boot-grow-start")) ? 0 : 2;
         } else if (!strcmp(command, "boot-screen-lit") || !strcmp(command, "boot-screen-unavailable")) {
             if (!AcceptBootScreen()) {
                 result = 2;

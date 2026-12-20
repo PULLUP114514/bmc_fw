@@ -183,6 +183,28 @@ int main(void)
     poll_ready(false);
     assert(boots == 1 && bmc_recovery_d1s_attempts() == 1);
     printf("D1s reset after READY: timeout=30000ms retry=%d\n", boots);
+    /* The independent reset watcher must neither cut short nor renew the
+     * migration allowance. DONE starts a fresh normal READY deadline. */
+    assert(BmcDebugDataGrowth(true));
+    clock_ms += 299999;
+    bmc_debug_watch_boot();
+    poll_ready(false);
+    assert(boots == 1 && bmc_recovery_d1s_attempts() == 1);
+    ++clock_ms;
+    poll_ready(false);
+    assert(boots == 2 && bmc_recovery_d1s_attempts() == 2);
+    assert(BmcDebugDataGrowth(true));
+    clock_ms += 45000;
+    assert(BmcDebugDataGrowth(false));
+    clock_ms += 29999;
+    poll_ready(false);
+    assert(!rescues);
+    ++clock_ms;
+    poll_ready(false);
+    assert(rescues == 1 && bmc_recovery_d1s_attempts() == 3);
+    poll_ready(true);
+    assert(!BmcDebugDataGrowth(true));
+    printf("Data growth: 300 s deadline, 30 s after DONE, rejected after READY\n");
     prepare_error = 88;
     restarts = 0;
     assert(attempt(BMC_BOOT_DEFAULT) == 88 && !restarts && fel_calls == 1);
