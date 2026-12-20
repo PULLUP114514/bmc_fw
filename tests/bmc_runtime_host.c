@@ -371,13 +371,24 @@ static void test_shutdown_and_reset(void)
 static void test_reset_during_ready(void)
 {
     fresh();
+    unsigned notes = awake_notes, marks = ready_marks;
+    uint32_t old_epoch = lifecycle.epoch;
+    receive_hook = bmc_runtime_boot_seen;
+    transact(2, old_epoch);
+    receive_hook = NULL;
+    assert(response[5] == 1 && response[6] == BMC_APP_RECOVERY && !(response[7] & 1));
+    assert(!lifecycle.armed && !file_allowed && !bmc_runtime_app_ready() && boot_performance);
+    assert(awake_notes == notes && ready_marks == marks);
+    advance(20);
+    assert(lifecycle.epoch != old_epoch && !file_allowed && !bmc_runtime_app_ready());
     transact(2, lifecycle.epoch);
-    assert(!boot_performance);
+    assert(!boot_performance && file_allowed && bmc_runtime_app_ready());
     unsigned previous_marks = ready_marks;
     receive_hook = bmc_runtime_boot_seen;
     transact(2, lifecycle.epoch);
     receive_hook = NULL;
     assert(boot_seen && boot_performance && ready_marks == previous_marks);
+    assert(response[5] == 1 && !file_allowed && !bmc_runtime_app_ready());
     advance(20);
     assert(!lifecycle.armed && boot_performance);
     transact(2, lifecycle.epoch);

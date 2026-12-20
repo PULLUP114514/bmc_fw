@@ -316,7 +316,23 @@ static void receive(uint64_t now)
     bool was_armed = lifecycle.armed;
     unsigned result;
     size_t payload_length = 0;
-    if (request[3] <= 3) {
+    if (op == 2) {
+        /* A BootROM IRQ invalidates the epoch before poll can reset it.
+         * Commit READY and its RTC/PM effects together or reject it as stale. */
+        portENTER_CRITICAL(&wire_lock);
+        result = boot_seen ? 1 : bmc_lifecycle_request(&lifecycle, op, request[4], now);
+        if (!result) {
+            charge_deadline_ms = 0;
+            bmc_recovery_mark_app_ready();
+            bmc_pm_boot(false);
+        }
+        portEXIT_CRITICAL(&wire_lock);
+        if (!result) {
+            bmc_pass_note_app_awake();
+            uart_skip_until_ready = false;
+            bmc_debug_uart_boot_finished();
+        }
+    } else if (request[3] <= 3) {
         result = bmc_lifecycle_request(&lifecycle, request[3], request[4], now);
         if (op == 1) {
             /* srgnboot can keep showing charge status without arming READY.
@@ -439,19 +455,6 @@ static void receive(uint64_t now)
         fel_delivered = false;
         fel_expires = now + 3000;
         portEXIT_CRITICAL(&wire_lock);
-    }
-    if (!result && request[3] == 2) {
-        /* A reset IRQ can invalidate this READY before its handler finishes. */
-        portENTER_CRITICAL(&wire_lock);
-        if (!boot_seen) {
-            charge_deadline_ms = 0;
-            bmc_recovery_mark_app_ready();
-            bmc_pm_boot(false);
-        }
-        portEXIT_CRITICAL(&wire_lock);
-        bmc_pass_note_app_awake();
-        uart_skip_until_ready = false;
-        bmc_debug_uart_boot_finished();
     }
     if (!was_armed && lifecycle.armed && key_stable) lifecycle.released = false;
     int64_t age_ms;
@@ -625,7 +628,7 @@ void bmc_runtime_poll(void)
         cut_power(false);
         return;
     }
-    bmc_files_allow(lifecycle.armed && lifecycle.state != BMC_APP_STOPPING &&
+    bmc_files_allow(bmc_runtime_app_ready() &&
                     !app_ota_pending() && !fel_sequence);
     portENTER_CRITICAL(&wire_lock);
     bool delivered = fel_delivered;
@@ -751,7 +754,10 @@ bool bmc_runtime_can_sleep(void)
 
 bool bmc_runtime_app_ready(void)
 {
-    return lifecycle.armed && lifecycle.state == BMC_APP_RUNNING;
+    portENTER_CRITICAL(&wire_lock);
+    bool ready = !boot_seen && lifecycle.armed && lifecycle.state == BMC_APP_RUNNING;
+    portEXIT_CRITICAL(&wire_lock);
+    return ready;
 }
 
 void bmc_runtime_status(char *out, size_t size)
