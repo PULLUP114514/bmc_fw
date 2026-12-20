@@ -646,10 +646,10 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         portENTER_CRITICAL(&lock);
         uint8_t repair = repair_mask;
         portEXIT_CRITICAL(&lock);
-        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u",
+        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u finished=%u",
                  pending, requested, (unsigned long)s.stage, (unsigned long)s.state, (unsigned long)s.session,
                  (unsigned long)s.acknowledged_seq, (unsigned long)s.consumed, (unsigned long)s.durable, (unsigned long)s.error,
-                 bmc_ota_staged(), bmc_ota_committed(), repair);
+                 bmc_ota_staged(), bmc_ota_committed(), repair, transaction_finished);
         return ESP_OK;
     }
     if (!strcmp(cmd, "ota-finish")) {
@@ -687,8 +687,10 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         if (bmc_ota_committed()) return ESP_ERR_INVALID_STATE;
         bool local = !strcmp(cmd, "ota-bmc"), aborting = !strcmp(cmd, "ota-abort");
         portENTER_CRITICAL(&lock);
+        bool committed = transaction_finished;
         bool unfinished_local = local_mode && requested && status.state != 4;
         portEXIT_CRITICAL(&lock);
+        if (aborting && committed) return ESP_ERR_INVALID_STATE;
         if (unfinished_local && !local && !aborting) return ESP_ERR_INVALID_STATE;
         if (!aborting) err = reserve_assembly();
         /* Never stop the running D1s or discard a staged image until recovery is durable. */

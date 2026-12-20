@@ -1376,7 +1376,7 @@ static esp_err_t api(httpd_req_t *req)
         if (!receive_body(req, (uint8_t *)command, req->content_len, &remaining, epoch, "ctrl_rx")) return ESP_FAIL;
         command[req->content_len] = 0;
         if (strlen(command) != req->content_len || (strcmp(command, "ota") && strcmp(command, "ota-finish") &&
-            strcmp(command, "ota-bmc") && strcmp(command, "ota-reboot") &&
+            strcmp(command, "ota-bmc") && strcmp(command, "ota-reboot") && strcmp(command, "ota-status") &&
             strcmp(command, "ota-abort") && strcmp(command, "boot") && strcmp(command, "charger-status") &&
             strcmp(command, "charger-input 500") && strcmp(command, "charger-input 1000") &&
             strcmp(command, "time-status") && strncmp(command, "time ", 5) && strncmp(command, "date ", 5)))

@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id), uuid = n => `6e4000${n.toString(16).padStart(2, '0')}-b5a3-f393-e0a9-e50e24dcca9e`;
   const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 5: 32<<20, 7: 1536<<10};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  let device, chars, bleCipher = null, cleanupAuth = null, httpToken = null, busy = false, cancelled = false, completed = false, completedBmc = false;
+  let device, chars, bleCipher = null, cleanupAuth = null, httpToken = null, busy = false, abortable = false, cancelled = false, completed = false, completedBmc = false;
   const connected = () => Boolean(httpToken || (device?.gatt.connected && bleCipher));
   const bleEnc = new TextEncoder(), bleDec = new TextDecoder(), BOND_STORE = 'epass_ble_bonds_v1';
   const toU8 = v => v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength);
@@ -118,7 +118,7 @@
            new TextDecoder().decode(data.subarray(0, 512)).includes('ePass Next OpenSBI\0');
   }
   function notice(text) { $('notice').textContent = text; }
-  function controls() { $('connect').disabled = busy || Boolean(httpToken); for (const id of ['wifiSta','wifiAp','wifiStop']) $(id).disabled = busy || !device?.gatt.connected; $('start').disabled = busy || !connected(); $('abort').disabled = !busy; $('boot').disabled = busy || !completed || !connected(); }
+  function controls() { $('connect').disabled = busy || Boolean(httpToken); for (const id of ['wifiSta','wifiAp','wifiStop']) $(id).disabled = busy || !device?.gatt.connected; $('start').disabled = busy || !connected(); $('abort').disabled = !abortable || cancelled; $('boot').disabled = busy || !completed || !connected(); }
   function crc32(bytes) { let crc = 0xffffffff; for (const byte of bytes) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1)); } return (crc ^ 0xffffffff) >>> 0; }
   function frame(op, session, seq, offset, payload = new Uint8Array()) {
     if (payload.length > 2016) throw Error('帧载荷过长');
@@ -236,6 +236,27 @@
     if(batch.length) await sendBatch(batch,limit);
     const end=await send(frame(12,session,seq,data.length));
     if(target!==5 && end.durable!==data.length) throw Error('END 持久化字节数不符');
+    return session;
+  }
+
+  async function commit(session, bmc) {
+    if(cancelled) throw Error('用户中止');
+    abortable=false;
+    controls();
+    notice('正在提交更新，提交期间无法中止…');
+    try {
+      await control('ota-finish');
+    } catch(error) {
+      // The device might already have committed before the final reply was lost.
+      let reply='';
+      try { reply=await control('ota-status'); } catch(_) {}
+      const fields=new Set(reply.split(' '));
+      if(!['session='+session,'pending=0','finished=1','bmc_committed='+Number(bmc)].every(key=>fields.has(key)))
+        throw Error('提交结果未确认，请先检查设备状态，勿直接重传。'+error.message);
+    }
+    completed=true;
+    completedBmc=bmc;
+    notice('全部 END 已确认，更新已提交，尚未重启；可点击启动已更新系统。');
   }
 
   function showProgress(s,session,seq) { $('received').value=s.consumed; $('durable').value=s.durable; $('status').textContent=`session ${session.toString(16)} / seq ${seq}\n已接收 ${s.consumed} B\n已持久化 ${s.durable} B`; }
@@ -309,15 +330,19 @@
       const hex=Array.from(image.hash,b=>b.toString(16).padStart(2,'0')).join(''), expected=$('hash').value.trim().toLowerCase();
       if(expected && (!/^[0-9a-f]{64}$/.test(expected) || expected!==hex)) throw Error('预期 SHA256 与文件不符');
       notice(`SHA256 ${hex} · 正在进入更新模式`);
-      if(bmc) {await control('ota-bmc');await stage(3);notice('正在写入 BMC 备用槽；END 后暂存，不切槽、不重启');await upload(bmc.image,7);}
-      if(others.length) {await control('ota');await stage(2);for(const entry of others) {notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);await upload(entry.image,entry.target);}}
-      if(target!==5) {await control('ota-finish');completed=true;completedBmc=Boolean(bmc);notice('全部 END 已确认，更新已提交，尚未重启；可点击启动已更新系统。');} else notice('END 已确认，传输及 SHA256 校验通过；未写入 NAND，保持更新模式。');
+      let session;
+      abortable=true;
+      controls();
+      if(bmc) {await control('ota-bmc');await stage(3);notice('正在写入 BMC 备用槽；END 后暂存，不切槽、不重启');session=await upload(bmc.image,7);}
+      if(others.length && !cancelled) {await control('ota');await stage(2);for(const entry of others) {notice(`正在传输目标 ${entry.target}，共 ${images.length} 个镜像`);session=await upload(entry.image,entry.target);}}
+      if(target!==5) await commit(session,Boolean(bmc)); else notice('END 已确认，传输及 SHA256 校验通过；未写入 NAND，保持更新模式。');
     } catch(e){notice(`更新未完成：${e.message}`);} finally{
-      if(cancelled && connected()) { try{await control('ota-abort');notice('已中止，设备保持更新状态');}catch(e){notice(e.message);} }
+      abortable=false;controls();
+      if(cancelled && !completed && connected()) { try{await control('ota-abort');notice('已中止，设备保持更新状态');}catch(e){notice(e.message);} }
       cancelled=false;busy=false;controls();
     }
   };
-  $('abort').onclick=()=>{cancelled=true;notice('正在停止发送…');};
+  $('abort').onclick=()=>{if(!abortable || cancelled) return;cancelled=true;controls();notice('正在停止发送…');};
   $('boot').onclick=async()=>{busy=true;controls();try{await control(completedBmc?'ota-reboot':'boot');completed=false;notice('启动命令已确认；请重新连接设备验证新固件运行状态');}catch(e){notice(e.message);}finally{busy=false;controls();}};
   controls();
 })();

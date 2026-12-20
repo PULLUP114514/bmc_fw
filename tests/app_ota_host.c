@@ -398,6 +398,8 @@ int main(void)
     ack(3,3,3); assert(status.state == 4 && mock_pending);
     assert(app_ota_command("ota-finish",msg,sizeof(msg)) == ESP_OK);
     assert(!mock_pending && !requested);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+    assert(!mock_pending && !requested && transaction_finished);
     assert(app_ota_command("ota-rescue",msg,sizeof(msg)) == ESP_OK);
     assert(mock_slot && mock_pending);
     hello.arg=1; app_ota_seal(&hello); receive(&hello, epoch);
@@ -624,4 +626,5 @@ int main(void)
     puts("standalone touch rejection, SPL rejection, DATA durability and END success/failure passed");
     puts("HTTP full-frame credit, exact retry, ingress ownership and reset generation passed");
     puts("CRC, fragmented credit, ACK bounds, durable END, pending, rescue and abort passed");
+    return 0;
 }

@@ -1,0 +1,80 @@
+// HTTP and DOM stand-ins. All page event handlers come from web/ota.js.
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { once } = require('node:events');
+const [host, web] = process.argv.slice(2);
+const script = new vm.Script(fs.readFileSync(web, 'utf8'), {filename: 'web/ota.js'});
+
+async function trial(target, mode) {
+    const child = spawn(host, [], {stdio: ['pipe', 'pipe', 'inherit']});
+    const exited = once(child, 'exit');
+    const replies = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+    const fields = {};
+    const element = id => fields[id] ??= {files: [], value: ''};
+    const data = new Uint8Array(288);
+    data[0] = 0xe9;
+    element('target').value = String(target);
+    element('file').files = [{size: data.length, arrayBuffer: async () => data.buffer}];
+    const commands = [];
+    let last;
+    async function fetch(path, options) {
+        if (path === '/v1/capabilities') return new Response('{"ota_fast_batch":1}');
+        const action = path === '/v1/control' ? options.body :
+            path === '/v1/status' ? 'status' : 'wire ' + Buffer.from(options.body).toString('hex');
+        child.stdin.write(action + '\n');
+        const line = await replies.next();
+        assert(!line.done);
+        if (action === 'ota-status') {
+            commands.push(action);
+            return new Response('OK ' + (mode === 'stale' ? line.value.replace(/session=\d+/, 'session=0') : line.value));
+        }
+        last = JSON.parse(line.value);
+        if (mode === 'early' && path === '/v1/channels/ota' && options.body[4] === 12) {
+            assert.equal(element('abort').disabled, false);
+            element('abort').onclick();
+        }
+        if (path !== '/v1/control') return new Response(Buffer.from(last.status, 'hex'));
+        commands.push(action + (last.rc ? '(拒绝)' : ''));
+        if (action === 'ota-finish' && mode !== 'normal') {
+            assert.equal(last.rc, 0);
+            assert.equal(last.pending, 0);
+            assert.equal(element('abort').disabled, true);
+            element('abort').onclick();  // A queued click must also be harmless.
+            if (mode === 'lost' || mode === 'stale') throw new Error('lost reply');
+        }
+        return new Response(last.rc ? 'control_failed' : 'OK ' + action, {status: last.rc ? 409 : 200});
+    }
+    try {
+        script.runInNewContext({
+            crypto: require('node:crypto').webcrypto, document: {getElementById: element},
+            location: {protocol: 'http:', hash: '#token=simulation', pathname: '/', search: ''},
+            history: {replaceState() {}}, fetch, URLSearchParams, AbortController,
+            TextEncoder, TextDecoder, setTimeout, clearTimeout
+        });
+        await element('start').onclick();
+        const bmc = target === 7;
+        const early = mode === 'early';
+        const query = mode === 'lost' || mode === 'stale';
+        assert.deepEqual(commands, [bmc ? 'ota-bmc' : 'ota', early ? 'ota-abort' : 'ota-finish',
+            ...(query ? ['ota-status'] : [])]);
+        assert.equal(Boolean(last.pending), early);
+        assert.equal(Boolean(last.finished), !early);
+        assert.equal(Boolean(last.committed), !early && bmc);
+        assert.equal(element('boot').disabled, early || mode === 'stale');
+        const notice = element('notice').textContent;
+        assert(notice.includes(early ? '已中止' : mode === 'stale' ? '提交结果未确认' : '已提交'), notice);
+        console.log('BMC-53', mode, commands.join(' → '), 'notice=' + notice);
+    } finally {
+        child.stdin.end();
+        const [rc] = await exited;
+        assert.equal(rc, 0);
+    }
+}
+
+(async () => {
+    for (const target of [1, 7]) for (const mode of ['normal', 'early', 'late', 'lost', 'stale'])
+        await trial(target, mode);
+})().catch(error => { console.error(error); process.exitCode = 1; });
