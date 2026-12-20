@@ -1,0 +1,116 @@
+#include <assert.h>
+#include <stdio.h>
+#include "bmc_sleep.h"
+#include "../bootloader_components/bmc_rescue/recovery_state.h"
+#include "../bootloader_components/bmc_rescue/sleep_state.h"
+
+typedef int esp_err_t, nvs_handle_t;
+typedef struct { int baud_rate, data_bits, parity, stop_bits, flow_ctrl, source_clk; } uart_config_t;
+typedef struct { int uart_write, command; } ble_debug_callbacks_t;
+typedef struct { uint32_t custom[4]; } rtc_retain_mem_t;
+static rtc_retain_mem_t rtc;
+static int restarts, rom_requests, pm_error, task_error;
+static int control_lock, uart_default_divider, spi_error;
+static int64_t normal_boot_started_ms;
+static bool boot_decided, held, fel_default;
+
+#define bootloader_common_get_rtc_retain_mem() (&rtc)
+#define bootloader_common_reset_rtc_retain_mem() ((void)0)
+#define bootloader_common_update_rtc_retain_mem(...) ((void)0)
+#define esp_rom_get_reset_reason(core) 4
+#define RESET_REASON_CHIP_POWER_ON 1
+#define RESET_REASON_SYS_BROWN_OUT 2
+#define RESET_REASON_CORE_DEEP_SLEEP 3
+#define rtc_timer_ll_get_cycle_count(...) 0
+#define key_pressed() false
+#define key_held_for_rescue() false
+#define enter_rom_rescue() (++rom_requests)
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM 257
+#define ESP_RETURN_ON_ERROR(call, ...) do { int rc_ = (call); if (rc_) return rc_; } while (0)
+#define ESP_ERROR_CHECK(call) assert((call) == ESP_OK)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define EPASS_DISPLAY_RESCUE 1
+#define bmc_debug_enter_rescue(...) ESP_OK
+#define esp_task_wdt_reset() ESP_OK
+#define xSemaphoreTake(...) ((void)0)
+#define xSemaphoreGive(...) ((void)0)
+#define xSemaphoreCreateMutex() 1
+#define bmc_runtime_set_control(...) ((void)0)
+#define esp_log_level_set(...) ((void)0)
+#define esp_log_set_vprintf(...) ((void)0)
+#define nvs_flash_init() ESP_OK
+#define bmc_time_init() ((void)0)
+#define bmc_pass_init(...) ((void)0)
+#define nvs_open(key, mode, ptr) (*(ptr) = 1, 1)
+#define nvs_get_u8(...) 1
+#define nvs_close(...) ((void)0)
+#define uart_driver_install(...) ESP_OK
+#define uart_param_config(num, config) ((void)(config), ESP_OK)
+#define UART_DATA_8_BITS 0
+#define UART_PARITY_DISABLE 0
+#define UART_STOP_BITS_1 0
+#define UART_HW_FLOWCTRL_DISABLE 0
+#define UART_SCLK_XTAL 0
+#define REG_READ(...) 1
+#define uart_set_pin(...) ESP_OK
+#define app_ota_init() ESP_OK
+#define bmc_runtime_init() ESP_OK
+#define log_heap(...) ((void)0)
+#define spl_nand_prepare() ESP_OK
+#define uart_input 0
+#define control_command 0
+#define ble_debug_init(callbacks) ((void)(callbacks), ESP_OK)
+#define bmc_pm_radio_ready() pm_error
+#define bmc_runtime_resume_key_boot() ((void)0)
+#define xTaskCreate(...) (!task_error)
+#define pdPASS 1
+#define app_ota_pending() false
+#define spl_nand_enter_fel() ESP_OK
+#define BmcRuntimeBootCharge() ESP_OK
+#define spl_nand_boot(...) ESP_OK
+#define vTaskDelay(...) ((void)0)
+#define gpio_set_level(...) ((void)0)
+#define esp_restart() do { ++restarts; return debug_err; } while (0)
+#define esp_timer_get_time() 5000000
+
+esp_err_t bmc_debug_boot_default(bmc_boot_t boot);
+#include "boot_under_test.h"
+
+static int attempt(bmc_boot_t boot)
+{
+    boot_decided = false;
+    held = true;
+    normal_boot_started_ms = 0;
+    return start_app(boot);
+}
+
+int main(void)
+{
+    for (bmc_boot_t boot = BMC_BOOT_KEY; boot <= BMC_BOOT_CHARGE; ++boot) {
+        rtc.custom[0] = bmc_recovery_encode_pair(2, 1);
+        bmc_sleep_retain_key(rtc.custom, 42);
+        if (boot == BMC_BOOT_CHARGE) bmc_sleep_retain(rtc.custom, false);
+        assert(attempt(boot) == ESP_OK && !held);
+        assert(!bmc_recovery_boot_attempts() && bmc_recovery_d1s_attempts() == 1);
+        for (int task = 0; task <= 1; ++task) {
+            pm_error = task ? ESP_OK : 115;
+            task_error = task;
+            restarts = rom_requests = 0;
+            for (unsigned n = 1; n <= BMC_RECOVERY_FAILED_BOOTS; ++n) {
+                bootloader_after_init();
+                assert(!rom_requests);
+                assert(attempt(boot) == (task ? ESP_ERR_NO_MEM : pm_error));
+                assert(bmc_recovery_boot_attempts() == n);
+                assert(bmc_recovery_d1s_attempts() == 1);
+            }
+            bootloader_after_init();
+            assert(rom_requests == 1 && restarts == 3);
+            printf("boot=%d fault=%s restarts=%d ROM=%d D1s=%u\n", boot,
+                   task ? "task" : "pm", restarts, rom_requests, bmc_recovery_d1s_attempts());
+            pm_error = task_error = 0;
+            assert(attempt(boot) == ESP_OK && !bmc_recovery_boot_attempts());
+        }
+    }
+}

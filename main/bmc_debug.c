@@ -910,7 +910,6 @@ esp_err_t bmc_debug_init(bmc_boot_t boot)
     esp_err_t ble_error = ble_debug_init(&callbacks);
     log_heap("after BLE");
     ESP_RETURN_ON_ERROR(ble_error, TAG, "BLE");
-    bmc_recovery_mark_bmc_alive();
     ESP_RETURN_ON_ERROR(bmc_pm_radio_ready(), TAG, "BLE power management");
     if (boot != BMC_BOOT_DEFAULT) {
         if (boot == BMC_BOOT_KEY) bmc_runtime_resume_key_boot();
@@ -919,6 +918,10 @@ esp_err_t bmc_debug_init(bmc_boot_t boot)
     }
     if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 7, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
+    /* The new task can already be handling READY. Serialize the RTC update. */
+    xSemaphoreTake(control_lock, portMAX_DELAY);
+    bmc_recovery_mark_bmc_alive();
+    xSemaphoreGive(control_lock);
     ESP_LOGI(TAG, "BLE debug ready; D1s UART capture armed");
     return ESP_OK;
 }
