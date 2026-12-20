@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define ESP_OK 0
+#define ble_hs_sched_reset(reason) ((void)0)
 #define ESP_ERR_INVALID_ARG 1
 #define ESP_FAIL 2
 #define ESP_ERR_NOT_FINISHED 3
