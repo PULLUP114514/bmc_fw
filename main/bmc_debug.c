@@ -593,6 +593,15 @@ void BmcDebugChargeHandoff(void)
     normal_boot_started_ms = esp_timer_get_time() / 1000;
 }
 
+bool BmcDebugDataGrowth(bool active)
+{
+    if (!normal_boot_started_ms || rescue_mode || sleep_preparing || self_ota_active)
+        return false;
+    /* A full NAND copy and readback can outlast the normal 30 s READY wait. */
+    normal_boot_started_ms = esp_timer_get_time() / 1000 + (active ? 270000 : 0);
+    return true;
+}
+
 bool bmc_debug_prepare_sleep(void)
 {
     if (!control_lock) return false;
