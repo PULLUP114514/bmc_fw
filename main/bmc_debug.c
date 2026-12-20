@@ -258,7 +258,8 @@ static bool escape_identity(const char *source, char *out, size_t capacity)
     return true;
 }
 
-static esp_err_t run_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
+static esp_err_t run_command(uint32_t ble_owner, const char *request, char *response,
+                             size_t capacity, uint64_t pass_owner)
 {
     if (!strcmp(request, "device-info")) {
         uint8_t mac[6];
@@ -318,7 +319,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
     if (!strcmp(request, "ble-adv-status") || !strncmp(request, "ble-adv ", 8))
         return ble_debug_adv_command(request, response, capacity);
     if (!strncmp(request, "ble-pass-", 9))
-        return bmc_pass_command(request, response, capacity);
+        return bmc_pass_command_from(pass_owner, request, response, capacity);
     if (!strncmp(request, "ble-pair-", 9) || !strcmp(request, "ble-bonds") ||
         !strncmp(request, "ble-unpair ", 11) || !strcmp(request, "ble-name") ||
         !strcmp(request, "ble-name-set") || !strncmp(request, "ble-name-set ", 13)) {
@@ -534,7 +535,7 @@ static esp_err_t local_command(const char *request, char *response, size_t capac
 {
     if (!strncmp(request, "ble-hid ", 8))
         return ble_display_input(request, bmc_link_display_owner(), response, capacity);
-    return run_command(0, request, response, capacity);
+    return run_command(0, request, response, capacity, 0);
 }
 
 static esp_err_t control_command(uint32_t ble_owner, const char *request, char *response, size_t capacity)
@@ -577,7 +578,7 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
     }
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ble_owner && ble_owner != ble_debug_connection_id() ? ESP_ERR_INVALID_STATE :
-                    run_command(ble_owner, request, response, capacity);
+                    run_command(ble_owner, request, response, capacity, ble_owner);
     xSemaphoreGive(control_lock);
     return err;
 }
@@ -613,7 +614,9 @@ esp_err_t bmc_debug_link_command(const char *request, char *response, size_t cap
     if (!control_lock || !request || !response || !capacity) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (bmc_link_session_valid(link_epoch)) err = run_command(0, request, response, capacity);
+    if (bmc_link_session_valid(link_epoch)) {
+        err = run_command(0, request, response, capacity, (UINT64_C(1) << 32) | link_epoch);
+    }
     else snprintf(response, capacity, "Wi-Fi session expired");
     xSemaphoreGive(control_lock);
     return err;
@@ -785,7 +788,7 @@ static void debug_task(void *arg)
                 finish_requested = false;
                 if (spl_nand_is_fel() && !sleep_preparing && !self_ota_active && !app_ota_pending()) {
                     char response[64];
-                    esp_err_t err = run_command(0, "boot", response, sizeof(response));
+                    esp_err_t err = run_command(0, "boot", response, sizeof(response), 0);
                     ESP_LOGI(TAG, "USB maintenance complete: %s", esp_err_to_name(err));
                 }
             }

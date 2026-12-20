@@ -109,6 +109,8 @@ bool bmc_flight_mode(void)
 
 static uint8_t stage_buf[BMC_PASS_MAX_FRAME];
 static uint16_t stage_high_water;
+static uint16_t stage_expected;
+static uint64_t stage_owner;
 
 static const esp_partition_t *storage_part;
 static uint32_t storage_total_pages;
@@ -565,6 +567,7 @@ void bmc_pass_init(bool fast_wake)
         return;
     }
     delivered_seq = 0;
+    stage_high_water = stage_expected = 0;
     rollback_pending = !fast_wake;
     if (rtc_valid()) {
         sync_unread_atomic();
@@ -1397,6 +1400,11 @@ static esp_err_t handle_pop_locked(uint32_t ack_seq, char *response, size_t capa
 
 esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
 {
+    return bmc_pass_command_from(0, request, response, capacity);
+}
+
+esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *response, size_t capacity)
+{
     if (!request || !response || capacity < 32) return ESP_ERR_INVALID_ARG;
     if (!pass_initialized) bmc_pass_init(false);
 
@@ -1481,13 +1489,30 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
             return ESP_ERR_INVALID_ARG;
         }
         lock_pass();
-        if (offset == 0) {
-            memset(stage_buf, 0, sizeof(stage_buf));
+        /* Only a new first fragment may take ownership. A retransmission
+         * on the same transport must agree with every byte already staged.
+         * Legacy writers have no transaction ID: cancel ambiguous overlaps. */
+        if (!offset) {
+            if (!stage_high_water || stage_owner != owner) stage_expected = 0;
+            stage_owner = owner;
             stage_high_water = 0;
         }
+        if (stage_owner != owner || offset != stage_high_water) {
+            unlock_pass();
+            snprintf(response, capacity, "card upload out of sequence");
+            return ESP_ERR_INVALID_STATE;
+        }
+        size_t overlap = stage_expected - offset;
+        if (overlap > chunk_len) overlap = chunk_len;
+        if (memcmp(stage_buf + offset, chunk, overlap)) {
+            stage_high_water = stage_expected = 0;
+            unlock_pass();
+            snprintf(response, capacity, "conflicting card upload, restart");
+            return ESP_ERR_INVALID_STATE;
+        }
         memcpy(stage_buf + offset, chunk, chunk_len);
-        if (offset + chunk_len > stage_high_water)
-            stage_high_water = (uint16_t)(offset + chunk_len);
+        stage_high_water = (uint16_t)(offset + chunk_len);
+        if (stage_high_water > stage_expected) stage_expected = stage_high_water;
         snprintf(response, capacity, "{\"staged\":%u}", (unsigned)stage_high_water);
         unlock_pass();
         return ESP_OK;
@@ -1504,7 +1529,14 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
         if (*end) return ESP_ERR_INVALID_ARG;
 
         lock_pass();
-        if (stage_high_water < total || !validate_logical_frame(stage_buf, total)) {
+        if (stage_owner != owner || !stage_high_water) {
+            unlock_pass();
+            snprintf(response, capacity, "no matching card upload");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (stage_high_water != total || stage_expected != total ||
+            !validate_logical_frame(stage_buf, total)) {
+            stage_high_water = stage_expected = 0;
             unlock_pass();
             snprintf(response, capacity, "staged card failed validation");
             return ESP_ERR_INVALID_CRC;
@@ -1521,6 +1553,7 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
             tx_dirty = true;
             rtc_seal();
         }
+        stage_high_water = stage_expected = 0;
         write_status_locked(response, capacity);
         unlock_pass();
         return ESP_OK;
@@ -1554,7 +1587,7 @@ esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity)
         if (full_reset) {
             rtc_state.mode = BMC_PASS_AUTO;
             rtc_state.activation = PASS_UNCONFIRMED;
-            stage_high_water = 0;
+            stage_high_water = stage_expected = 0;
             rtc_state.own_len = 0;
             memset(rtc_state.own_frame, 0, sizeof(rtc_state.own_frame));
             memset(rtc_state.blocked, 0, sizeof(rtc_state.blocked));

@@ -350,6 +350,43 @@ static void test_pop_gap(void)
     assert(!bmc_pass_unread_count());
 }
 
+static void test_card_owner(void)
+{
+    char reply[1024], put[180], commit[48], part[145];
+    uint8_t a[152], b[152];
+    make_card(33, 0, 140, 1, a);
+    make_card(33, 0, 140, 2, b);
+    snprintf(commit, sizeof(commit), "ble-pass-commit %u", (unsigned)sizeof(a));
+    for (unsigned initial = 0; initial <= 1; ++initial) {
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            uint64_t owner = initial ^ pass;
+            const uint8_t *card = pass ? b : a;
+            for (size_t off = 0; off < sizeof(a); off += 108) {
+                assert(base64_encode(card + off, off ? 44 : 108, part, sizeof(part)));
+                snprintf(put, sizeof(put), "ble-pass-put %zu b64:%s", off, part);
+                assert(bmc_pass_command_from(owner, put, reply, sizeof(reply)) == ESP_OK);
+                if (!off) assert(bmc_pass_command_from(owner, put, reply, sizeof(reply)) == ESP_OK);
+            }
+        }
+        unsigned writes = nvs_write_commits;
+        assert(bmc_pass_command_from(initial, commit, reply, sizeof(reply)) != ESP_OK);
+        assert(writes == nvs_write_commits);
+        assert(bmc_pass_command_from(initial ^ 1, commit, reply, sizeof(reply)) == ESP_OK);
+        assert(!memcmp(rtc_state.own_frame, b, sizeof(b)));
+        assert(bmc_pass_command_from(initial ^ 1, commit, reply, sizeof(reply)) != ESP_OK);
+    }
+    assert(bmc_pass_command(put, reply, sizeof(reply)) != ESP_OK);  /* missing start */
+    for (int i = 0; i < 2; ++i) {
+        assert(base64_encode(i ? b : a, 108, part, sizeof(part)));
+        snprintf(put, sizeof(put), "ble-pass-put 0 b64:%s", part);
+        assert((bmc_pass_command(put, reply, sizeof(reply)) == ESP_OK) == !i);
+    }
+    assert(bmc_pass_command(commit, reply, sizeof(reply)) != ESP_OK);
+    stage_and_commit_card(a, sizeof(a));
+    pass_cold_boot();
+    assert(!memcmp(rtc_state.own_frame, a, sizeof(a)));
+}
+
 int main(void)
 {
     memset(fake_flash, 0xff, sizeof(fake_flash));
@@ -574,6 +611,7 @@ int main(void)
     test_ack_read_errors();
     test_partial_ack();
     test_pop_gap();
+    test_card_owner();
     puts("bmc_pass host: air codec, CRC16, 480B b64 pop, 30m dedup, blocklist, RTC+flash spill, 24h pocket PASS");
     return 0;
 }

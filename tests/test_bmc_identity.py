@@ -12,7 +12,7 @@ class IdentityTests(unittest.TestCase):
         source = (Path(__file__).parents[1] / 'main/bmc_debug.c').read_text()
         start = source.index('static bool escape_identity(')
         end = source.index('    if (sleep_preparing', start)
-        actual = source[start:end] + '    (void)ble_owner; return ESP_ERR_INVALID_ARG;\n}\n'
+        actual = source[start:end] + '    (void)ble_owner; (void)pass_owner; return ESP_ERR_INVALID_ARG;\n}\n'
         harness = r'''
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,10 +41,10 @@ static const struct app_desc *esp_app_get_description(void) {
         main = r'''
 int main(void) {
     char response[506], small[8];
-    assert(run_command(1, "device-info", response, sizeof(response)) == ESP_OK);
+    assert(run_command(1, "device-info", response, sizeof(response), 1) == ESP_OK);
     assert(strlen(response) + 3 < 512);
     puts(response);
-    assert(run_command(1, "device-info", small, sizeof(small)) == ESP_ERR_INVALID_SIZE);
+    assert(run_command(1, "device-info", small, sizeof(small), 1) == ESP_ERR_INVALID_SIZE);
     return 0;
 }
 '''

@@ -102,6 +102,9 @@ void bmc_pass_set_rf_tier(bmc_pass_rf_tier_t tier);
 bmc_pass_rf_tier_t bmc_pass_get_rf_tier(void);
 
 esp_err_t bmc_pass_command(const char *request, char *response, size_t capacity);
+/* Owner 0 is the local SPI client. BLE connections and link sessions use
+ * distinct nonzero owners for the lifetime of one transport session. */
+esp_err_t bmc_pass_command_from(uint64_t owner, const char *request, char *response, size_t capacity);
 
 #ifdef __cplusplus
 }
