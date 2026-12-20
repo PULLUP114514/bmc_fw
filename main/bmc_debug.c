@@ -781,21 +781,25 @@ static void debug_task(void *arg)
                 next_requested |= bmc_usb_next_rx(&next_match, bytes, n);
             } else {
                 finish_match = next_match = 0;
+                finish_requested = next_requested = false;
             }
         }
         if (xSemaphoreTake(control_lock, 0) == pdTRUE) {
-            if (next_requested) {
-                next_requested = false;
+            /* Keep complete frames across OTA contention, but never carry a
+             * request or partial match out of the current maintenance mode. */
+            if (sleep_preparing || !spl_nand_is_fel()) {
+                finish_match = next_match = 0;
+                finish_requested = next_requested = false;
+            } else if ((next_requested || finish_requested) && !self_ota_active &&
+                       !app_ota_pending() && !bmc_ota_committed()) {
                 /* Keep the live D1s bridge running until the host verifies the ESP image. */
-                if (fel_default && spl_nand_is_fel() && !sleep_preparing &&
-                    !self_ota_active && !app_ota_pending()) {
+                if (next_requested && fel_default) {
                     esp_err_t err = persist_mode(false);
                     ESP_LOGI(TAG, "USB next boot: %s", esp_err_to_name(err));
                 }
-            }
-            if (finish_requested) {
-                finish_requested = false;
-                if (spl_nand_is_fel() && !sleep_preparing && !self_ota_active && !app_ota_pending()) {
+                next_requested = false;
+                if (finish_requested) {
+                    finish_requested = false;
                     char response[64];
                     esp_err_t err = run_command(0, "boot", response, sizeof(response), 0);
                     ESP_LOGI(TAG, "USB maintenance complete: %s", esp_err_to_name(err));
